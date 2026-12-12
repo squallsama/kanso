@@ -31,7 +31,8 @@ use kanso_vk::spv::{
 use crate::ovk_nvn::{ovk_cpu_ptr_range, ovk_find_program, ovk_find_texture, NVN_TABLES, OVK_VK};
 use crate::ovk_types::{CachedShader, OunceProgram, OunceTexture, OvkFbKey, OvkRpKey, OvkSubmitCtx};
 use crate::ovk_vk::core::{
-    alloc_upload_sc_locked, current_upload_remaining, find_pool_range_for_gpu, flush_work_cmd_locked,
+    alloc_const_buf_locked, alloc_upload_sc_locked, current_upload_remaining, ensure_pool_vk_buffer,
+    find_pool_range_for_gpu, flush_work_cmd_locked, invalidate_static_buf_range, try_bind_persistent_buf_locked,
     upload_buf_handle, upload_ptr_base, upload_slice_cached_locked,
 };
 use crate::ovk_vk::pipe::{
@@ -229,6 +230,7 @@ pub(crate) unsafe fn find_prog_stage(
     if prog.is_null() {
         return None;
     }
+    crate::ovk_vk::shader::resolve_program_shaders_locked(prog);
     let p = &*prog;
     let cnt = (p.stage_count as usize).min(6);
     for s in 0..cnt {
@@ -249,6 +251,7 @@ unsafe fn prog_declares_stage(prog_u64: u64, stage: u8) -> bool {
     if prog.is_null() {
         return false;
     }
+    crate::ovk_vk::shader::resolve_program_shaders_locked(prog);
     let p = &*prog;
     let cnt = (p.stage_count as usize).min(6);
     p.stage_types[..cnt].contains(&stage)
@@ -700,7 +703,7 @@ pub(crate) fn choose_storage_image_descriptor_view(
 unsafe fn bind_shader_descriptor_set_locked(
     sc: &mut OvkSubmitCtx,
     st: &OvkReplayState,
-    prog: *const OunceProgram,
+    prog: *mut OunceProgram,
     prog_idx: usize,
     cs: *const CachedShader,
     pipe_layout: VkPipelineLayout,
@@ -795,7 +798,19 @@ unsafe fn bind_shader_descriptor_set_locked(
                 let c1 = &(*prog).c1_data[prog_idx];
                 let declared = b.size_bytes as usize;
                 let reserve = crate::ovk_vk::uniform_space::reserve(c1.len(), declared);
-                if let Some(off) =
+                if (*prog).c1_buf[prog_idx] != VK_NULL_HANDLE && (*prog).c1_alloc_len[prog_idx] >= reserve {
+                    binfos[n_writes].buffer = (*prog).c1_buf[prog_idx];
+                    binfos[n_writes].offset = (*prog).c1_off[prog_idx];
+                    binfos[n_writes].range = (*prog).c1_range[prog_idx];
+                } else if let Some((buf, off, range)) = alloc_const_buf_locked(c1, reserve, declared) {
+                    (*prog).c1_buf[prog_idx] = buf;
+                    (*prog).c1_off[prog_idx] = off;
+                    (*prog).c1_range[prog_idx] = range;
+                    (*prog).c1_alloc_len[prog_idx] = reserve;
+                    binfos[n_writes].buffer = buf;
+                    binfos[n_writes].offset = off;
+                    binfos[n_writes].range = range;
+                } else if let Some(off) =
                     crate::ovk_vk::upload_stats::with_source(crate::ovk_vk::upload_stats::Source::Const, 0, 0, || {
                         alloc_upload_sc_locked(Some(sc), c1.len(), reserve, c1.as_ptr())
                     })
@@ -831,6 +846,9 @@ unsafe fn bind_shader_descriptor_set_locked(
                     let mut bound_persistent_ssbo = false;
                     if b.kind == 1 {
                         if let Some((pool, poff, pavail)) = find_pool_range_for_gpu(addr) {
+                            if b.writable != 0 && (*pool).vk_buf == VK_NULL_HANDLE {
+                                ensure_pool_vk_buffer(pool);
+                            }
                             if (*pool).vk_buf != VK_NULL_HANDLE
                                 && !(*pool).mapped.is_null()
                                 && (poff as u64 % min_ssbo_align) == 0
@@ -895,6 +913,7 @@ unsafe fn bind_shader_descriptor_set_locked(
                                         binfos[n_writes].offset = poff as u64;
                                         binfos[n_writes].range = range_bytes as u64;
                                         bound_persistent_ssbo = true;
+                                        invalidate_static_buf_range(addr, range_bytes);
                                     } else if let Some(gaps) =
                                         shader_writes::pool_gaps(&sc.shader_writes, addr, range_bytes as u64)
                                     {
@@ -950,6 +969,20 @@ unsafe fn bind_shader_descriptor_set_locked(
                             }
                         }
                     }
+                    if !bound_persistent_ssbo && b.kind == 1 {
+                        let min_sz = (b.size_bytes as usize).max(256);
+                        let ssbo_range = align_u32(usz.max(min_sz) as u32, 256) as usize;
+                        if let Some((buf, off, len)) =
+                            try_bind_persistent_buf_locked(sc, addr, ssbo_range, min_ssbo_align as usize)
+                        {
+                            if len >= ssbo_range {
+                                binfos[n_writes].buffer = buf;
+                                binfos[n_writes].offset = off;
+                                binfos[n_writes].range = ssbo_range as u64;
+                                bound_persistent_ssbo = true;
+                            }
+                        }
+                    }
                     if !bound_persistent_ssbo {
                         let min_sz = (b.size_bytes as usize).max(256);
                         // A uniform buffer takes its data and the zeros behind it (uniform_space); a storage buffer
@@ -971,18 +1004,20 @@ unsafe fn bind_shader_descriptor_set_locked(
                             } else {
                                 crate::ovk_vk::uniform_space::range(usz, b.size_bytes as usize, off, OVK_UPLOAD_CAP)
                             };
-                            let mut avail = 0usize;
-                            let guest = ovk_cpu_ptr_range(addr, &mut avail);
-                            crate::ovk_vk::cmd_capture::watch_input(
-                                sc,
-                                if b.kind == 1 { "ssbo" } else { "ubo" },
-                                cs_ref.stage as u8,
-                                b.nvn_slot as u8,
-                                addr,
-                                usz.min(avail),
-                                guest,
-                                upload_ptr_base().add(off),
-                            );
+                            if crate::ovk_vk::cmd_capture::watch_active() {
+                                let mut avail = 0usize;
+                                let guest = ovk_cpu_ptr_range(addr, &mut avail);
+                                crate::ovk_vk::cmd_capture::watch_input(
+                                    sc,
+                                    if b.kind == 1 { "ssbo" } else { "ubo" },
+                                    cs_ref.stage as u8,
+                                    b.nvn_slot as u8,
+                                    addr,
+                                    usz.min(avail),
+                                    guest,
+                                    upload_ptr_base().add(off),
+                                );
+                            }
                         }
                     }
                 }
@@ -1261,13 +1296,13 @@ pub(crate) unsafe fn current_scissor_rect(st: &OvkReplayState, w: u32, h: u32, c
 unsafe fn bind_and_draw_one_locked(
     sc: &mut OvkSubmitCtx,
     st: &OvkReplayState,
-    prog_vs: *const OunceProgram,
+    prog_vs: *mut OunceProgram,
     vs_idx: usize,
     vs: *const CachedShader,
-    prog_fs: *const OunceProgram,
+    prog_fs: *mut OunceProgram,
     fs_idx: usize,
     fs: *const CachedShader,
-    prog_gs: *const OunceProgram,
+    prog_gs: *mut OunceProgram,
     gs_idx: usize,
     gs: *const CachedShader,
     pipe: VkPipeline,
@@ -1407,6 +1442,12 @@ unsafe fn bind_and_draw_one_locked(
                 vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
                 continue;
             }
+            if let Some((buf, off, _)) =
+                try_bind_persistent_buf_locked(sc, st.vb_addr[s], st.vb_size[s] as usize, 1)
+            {
+                vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
+                continue;
+            }
             {
                 let (a, n) = (st.vb_addr[s], st.vb_size[s].max(1));
                 let vk = OVK_VK.lock();
@@ -1428,22 +1469,24 @@ unsafe fn bind_and_draw_one_locked(
             if let Some(off) = uoff {
                 vbuf = up_buf;
                 voff = off as u64;
-                let mut avail = 0usize;
-                let guest = ovk_cpu_ptr_range(st.vb_addr[s], &mut avail);
-                let len = match st.vb_size[s] as usize {
-                    0 => avail,
-                    n => n.min(avail),
-                };
-                crate::ovk_vk::cmd_capture::watch_input(
-                    sc,
-                    "vertex",
-                    0,
-                    s as u8,
-                    st.vb_addr[s],
-                    len,
-                    guest,
-                    upload_ptr_base().add(off),
-                );
+                if crate::ovk_vk::cmd_capture::watch_active() {
+                    let mut avail = 0usize;
+                    let guest = ovk_cpu_ptr_range(st.vb_addr[s], &mut avail);
+                    let len = match st.vb_size[s] as usize {
+                        0 => avail,
+                        n => n.min(avail),
+                    };
+                    crate::ovk_vk::cmd_capture::watch_input(
+                        sc,
+                        "vertex",
+                        0,
+                        s as u8,
+                        st.vb_addr[s],
+                        len,
+                        guest,
+                        upload_ptr_base().add(off),
+                    );
+                }
             }
         }
         vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &vbuf, &voff);
@@ -1533,35 +1576,38 @@ unsafe fn bind_and_draw_one_locked(
             }
             vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, VK_INDEX_TYPE_UINT16);
         } else {
-            let Some(out_off) = upload_slice_cached_locked(
-                Some(sc),
-                index_addr,
-                (count as usize) * elem_sz,
-                256,
-                256,
-                crate::ovk_vk::upload_stats::Source::Index,
-            ) else {
-                return false;
-            };
-            if !sc.rp_active {
-                return false;
+            let idx_bytes = (count as usize) * elem_sz;
+            let idx_type = if elem_sz == 4 { VK_INDEX_TYPE_UINT32 } else { VK_INDEX_TYPE_UINT16 };
+            if let Some((buf, off, _)) = try_bind_persistent_buf_locked(sc, index_addr, idx_bytes, elem_sz) {
+                vkCmdBindIndexBuffer(sc.cmd, buf, off, idx_type);
+            } else {
+                let Some(out_off) = upload_slice_cached_locked(
+                    Some(sc),
+                    index_addr,
+                    idx_bytes,
+                    256,
+                    256,
+                    crate::ovk_vk::upload_stats::Source::Index,
+                ) else {
+                    return false;
+                };
+                if !sc.rp_active {
+                    return false;
+                }
+                if crate::ovk_vk::cmd_capture::watch_active() {
+                    crate::ovk_vk::cmd_capture::watch_input(
+                        sc,
+                        "index",
+                        0,
+                        0,
+                        index_addr,
+                        idx_bytes,
+                        src,
+                        upload_ptr_base().add(out_off),
+                    );
+                }
+                vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, idx_type);
             }
-            crate::ovk_vk::cmd_capture::watch_input(
-                sc,
-                "index",
-                0,
-                0,
-                index_addr,
-                (count as usize) * elem_sz,
-                src,
-                upload_ptr_base().add(out_off),
-            );
-            vkCmdBindIndexBuffer(
-                sc.cmd,
-                up_buf,
-                out_off as u64,
-                if elem_sz == 4 { VK_INDEX_TYPE_UINT32 } else { VK_INDEX_TYPE_UINT16 },
-            );
         }
         vkCmdDrawIndexed(sc.cmd, count as u32, inst_cnt, 0, base_vertex, first_inst);
     }
@@ -1593,13 +1639,13 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
         note_stage_missing(st.prog_vs, STAGE_VERTEX, GapEvent::Dropped);
         return;
     };
-    let (prog_fs, fs_idx, fs): (*const OunceProgram, usize, *const CachedShader) = match find_prog_stage(st.prog_fs, 1)
+    let (prog_fs, fs_idx, fs): (*mut OunceProgram, usize, *const CachedShader) = match find_prog_stage(st.prog_fs, 1)
     {
-        Some((p, i, s)) => (p as *const OunceProgram, i, s),
+        Some((p, i, s)) => (p, i, s),
         // The program has no fragment stage (a depth-only pass): draw with depth and stencil only.
         None if !prog_declares_stage(st.prog_fs, 1) => {
             crate::log_once!("[ouncevk] first draw without a fragment shader (depth and stencil only)");
-            (null(), 0, null())
+            (null_mut(), 0, null())
         }
         // The program has a fragment stage, and its shader is not there.
         None => {
@@ -1617,8 +1663,8 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
         }
     }
     let (prog_gs, gs_idx, gs) = match gs_info {
-        Some((p, i, s)) => (p as *const OunceProgram, i, s),
-        None => (null(), 0, null()),
+        Some((p, i, s)) => (p, i, s),
+        None => (null_mut(), 0, null()),
     };
     if crate::ovk_vk::cmd_capture::watch_skip_draw(sc, !fs.is_null()) {
         return;
@@ -1735,7 +1781,7 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
                                 prog_fs,
                                 fs_idx,
                                 fs,
-                                null(),
+                                null_mut(),
                                 0,
                                 null(),
                                 pipe,

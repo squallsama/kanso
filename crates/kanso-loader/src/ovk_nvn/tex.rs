@@ -20,7 +20,7 @@ use crate::ovk_nvn::{
     ovk_cpu_ptr_range, ovk_find_pool, ovk_find_program, ovk_find_samp_pool, ovk_find_tex_pool, ovk_find_texture,
     NVN_TABLES,
 };
-use crate::ovk_types::{CachedShader, OunceDescPool, OunceProgram, OunceSampSlot, OunceTexSlot, OunceTexture};
+use crate::ovk_types::{OunceDescPool, OunceProgram, OunceSampSlot, OunceTexSlot, OunceTexture};
 use crate::shims::core::{kanso_shims_tls_enter, kanso_shims_tls_exit, log_rust};
 use crate::spvpack::compute_nvn_stage_key;
 use crate::vk_ffi::VK_NULL_HANDLE;
@@ -1393,9 +1393,15 @@ unsafe extern "C" fn ovk_nvnProgFinalize(prog: *mut c_void) {
     }
     for s in 0..6 {
         (*rec).c1_data[s].clear();
+        (*rec).hashes[s] = [0u8; 8];
         (*rec).shaders[s] = null_mut();
         (*rec).modules[s] = VK_NULL_HANDLE;
+        (*rec).c1_buf[s] = VK_NULL_HANDLE;
+        (*rec).c1_off[s] = 0;
+        (*rec).c1_range[s] = 0;
+        (*rec).c1_alloc_len[s] = 0;
     }
+    (*rec).shaders_resolved = true;
     (*rec).in_use = false;
     core::ptr::write_bytes(prog, 0, 16);
 }
@@ -1412,10 +1418,16 @@ unsafe fn set_shaders_common(prog: *mut c_void, count: i32, raw: *const u8, stri
     if !rec.is_null() {
         for s in 0..6 {
             (*rec).c1_data[s].clear();
+            (*rec).hashes[s] = [0u8; 8];
             (*rec).shaders[s] = null_mut();
             (*rec).modules[s] = VK_NULL_HANDLE;
+            (*rec).c1_buf[s] = VK_NULL_HANDLE;
+            (*rec).c1_off[s] = 0;
+            (*rec).c1_range[s] = 0;
+            (*rec).c1_alloc_len[s] = 0;
         }
         (*rec).stage_count = count;
+        (*rec).shaders_resolved = true;
     }
 
     for i in 0..(count as usize) {
@@ -1477,22 +1489,12 @@ unsafe fn set_shaders_common(prog: *mut c_void, count: i32, raw: *const u8, stri
 
         if let Some(hash) = hash_opt {
             let st = i as u8;
-            let guard = kanso_shims_tls_enter();
-            let cs: *mut CachedShader = crate::ovk_vk::shader::get_or_create_shader(
-                if code_cpu.is_null() { &[] } else { core::slice::from_raw_parts(code_cpu, code_avail) },
-                hash,
-                st,
-            );
-            kanso_shims_tls_exit(guard);
             if !rec.is_null() {
                 (*rec).hashes[i] = hash;
-                (*rec).shaders[i] = cs;
-                if !cs.is_null() {
-                    (*rec).modules[i] = (*cs).module;
-                    (*rec).stage_types[i] = (*cs).stage;
-                } else {
-                    (*rec).stage_types[i] = st;
-                }
+                (*rec).shaders[i] = null_mut();
+                (*rec).modules[i] = VK_NULL_HANDLE;
+                (*rec).stage_types[i] = st;
+                (*rec).shaders_resolved = false;
             }
         }
     }

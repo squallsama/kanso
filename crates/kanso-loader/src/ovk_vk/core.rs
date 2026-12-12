@@ -44,7 +44,8 @@ use crate::vk_ffi::{
     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D,
     VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
     VK_NULL_HANDLE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -281,6 +282,166 @@ impl SliceCache {
     }
 }
 
+const POOL_FLAG_CPU_UNCACHED: i32 = 0x2;
+const STATIC_BUF_MIN_BYTES: usize = 1024;
+const STATIC_BUF_CAP: usize = 4096;
+const STATIC_BUCKETS: usize = 8192;
+const STATIC_EMPTY: u32 = u32::MAX;
+const CONST_SLAB_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+struct ConstSlab {
+    buf: VkBuffer,
+    mem: VkDeviceMemory,
+    ptr: *mut u8,
+    cap: usize,
+    off: usize,
+}
+
+unsafe impl Send for ConstSlab {}
+
+#[derive(Copy, Clone, Default)]
+struct StaticBufEntry {
+    gpu_addr: u64,
+    end: u64,
+    len: usize,
+    hash: u64,
+    stable_hits: u32,
+    last_batch: u32,
+    synced: bool,
+    live: bool,
+    vk_buf: VkBuffer,
+    poff: u64,
+}
+
+struct StaticBufCache {
+    entries: Vec<StaticBufEntry>,
+    buckets: Vec<u32>,
+    live_count: usize,
+    min_addr: u64,
+    max_end: u64,
+}
+
+unsafe impl Send for StaticBufCache {}
+
+impl StaticBufCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: Vec::new(),
+            live_count: 0,
+            min_addr: u64::MAX,
+            max_end: 0,
+        }
+    }
+
+    fn ensure_allocated(&mut self) {
+        if self.buckets.is_empty() {
+            self.entries.reserve(STATIC_BUF_CAP);
+            self.buckets = vec![STATIC_EMPTY; STATIC_BUCKETS];
+        }
+    }
+
+    #[inline(always)]
+    fn hash_key(addr: u64) -> usize {
+        ((addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize) & (STATIC_BUCKETS - 1)
+    }
+
+    fn find_slot(&self, addr: u64) -> Option<usize> {
+        if self.live_count == 0 || self.buckets.is_empty() {
+            return None;
+        }
+        let mut pos = Self::hash_key(addr);
+        loop {
+            let slot = self.buckets[pos];
+            if slot == STATIC_EMPTY {
+                return None;
+            }
+            let idx = slot as usize;
+            if self.entries[idx].gpu_addr == addr {
+                return if self.entries[idx].live { Some(idx) } else { None };
+            }
+            pos = (pos + 1) & (STATIC_BUCKETS - 1);
+        }
+    }
+
+    fn get_mut_live(&mut self, addr: u64) -> Option<&mut StaticBufEntry> {
+        let idx = self.find_slot(addr)?;
+        Some(&mut self.entries[idx])
+    }
+
+    fn upsert(&mut self, entry: StaticBufEntry) {
+        if self.entries.len() >= STATIC_BUF_CAP && self.find_slot(entry.gpu_addr).is_none() {
+            // Reclaim dead entries across stage changes by clearing once stale entries accumulate.
+            if self.live_count * 2 < self.entries.len() {
+                self.clear();
+            } else {
+                return;
+            }
+        }
+        self.ensure_allocated();
+        let mut pos = Self::hash_key(entry.gpu_addr);
+        loop {
+            let slot = self.buckets[pos];
+            if slot == STATIC_EMPTY {
+                if self.entries.len() >= STATIC_BUF_CAP {
+                    return;
+                }
+                let idx = self.entries.len() as u32;
+                self.entries.push(entry);
+                self.buckets[pos] = idx;
+                self.live_count += 1;
+                self.min_addr = self.min_addr.min(entry.gpu_addr);
+                self.max_end = self.max_end.max(entry.end);
+                return;
+            }
+            let idx = slot as usize;
+            if self.entries[idx].gpu_addr == entry.gpu_addr {
+                if !self.entries[idx].live {
+                    self.live_count += 1;
+                }
+                self.entries[idx] = entry;
+                self.min_addr = self.min_addr.min(entry.gpu_addr);
+                self.max_end = self.max_end.max(entry.end);
+                return;
+            }
+            pos = (pos + 1) & (STATIC_BUCKETS - 1);
+        }
+    }
+
+    fn invalidate_range(&mut self, addr: u64, size: usize) {
+        if size == 0 || self.live_count == 0 {
+            return;
+        }
+        let end = addr.saturating_add(size as u64);
+        if end <= self.min_addr || addr >= self.max_end {
+            return;
+        }
+        for e in self.entries.iter_mut() {
+            if e.live && e.gpu_addr < end && addr < e.end {
+                e.live = false;
+                e.synced = false;
+                e.stable_hits = 0;
+                e.vk_buf = VK_NULL_HANDLE;
+                self.live_count -= 1;
+            }
+        }
+        if self.live_count == 0 {
+            self.min_addr = u64::MAX;
+            self.max_end = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        if !self.buckets.is_empty() {
+            self.buckets.fill(STATIC_EMPTY);
+        }
+        self.live_count = 0;
+        self.min_addr = u64::MAX;
+        self.max_end = 0;
+    }
+}
+
 struct WorkBufState {
     cmd_pool: u64,
     upload_buf: VkBuffer,
@@ -294,6 +455,9 @@ struct WorkBufState {
     cap_ptr: *mut u8,
     cap_size: usize,
     slices: SliceCache,
+    batch_gen: u32,
+    const_slabs: Vec<ConstSlab>,
+    static_bufs: StaticBufCache,
 }
 
 unsafe impl Send for WorkBufState {}
@@ -313,6 +477,9 @@ impl WorkBufState {
             cap_ptr: null_mut(),
             cap_size: 0,
             slices: SliceCache::new(),
+            batch_gen: 1,
+            const_slabs: Vec::new(),
+            static_bufs: StaticBufCache::new(),
         }
     }
 }
@@ -421,7 +588,36 @@ pub(crate) unsafe fn create_buffer(size: VkDeviceSize, usage: u32, props: u32) -
     create_buffer_with_device(dev, &mp, size, usage, props)
 }
 
+pub(crate) unsafe fn create_host_buffer(
+    size: VkDeviceSize,
+    usage: u32,
+) -> Option<(VkBuffer, VkDeviceMemory, u32)> {
+    let (dev, mp) = {
+        let vk = OVK_VK.lock();
+        (vk.dev, vk.mem_props)
+    };
+    let cached =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    if let Some((buf, mem)) = create_buffer_with_device(dev, &mp, size, usage, cached) {
+        return Some((buf, mem, cached));
+    }
+    let coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    create_buffer_with_device(dev, &mp, size, usage, coherent).map(|(buf, mem)| (buf, mem, coherent))
+}
+
 static LAST_GPU_POOL_IDX: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn lookup_sorted_pool_range(ranges: &[(u64, u64, usize)], gpu_addr: u64) -> Option<(u64, u64, usize)> {
+    let pos = ranges.partition_point(|&(base, _, _)| base <= gpu_addr);
+    if pos > 0 {
+        let entry = ranges[pos - 1];
+        if gpu_addr >= entry.0 && gpu_addr < entry.1 {
+            return Some(entry);
+        }
+    }
+    None
+}
 
 pub(crate) unsafe fn find_pool_range_for_gpu(gpu_addr: u64) -> Option<(*mut OuncePool, usize, usize)> {
     if gpu_addr == 0 {
@@ -439,6 +635,17 @@ pub(crate) unsafe fn find_pool_range_for_gpu(gpu_addr: u64) -> Option<(*mut Ounc
             }
         }
     }
+    if let Some((base, _, i)) = lookup_sorted_pool_range(&tbl.pool_gpu_ranges, gpu_addr) {
+        if let Some(p) = tbl.pools.get_mut(i) {
+            if p.in_use && !p.is_virtual && p.gpu_base == base && p.size != 0 {
+                LAST_GPU_POOL_IDX.store(i, Ordering::Relaxed);
+                let off = (gpu_addr - p.gpu_base) as usize;
+                let avail = p.size.saturating_sub(off);
+                return Some((&mut **p as *mut OuncePool, off, avail));
+            }
+        }
+    }
+    #[cfg(test)]
     for (i, p) in tbl.pools.iter_mut().enumerate() {
         if !p.in_use || p.is_virtual || p.gpu_base == 0 || p.size == 0 {
             continue;
@@ -470,13 +677,12 @@ pub(crate) unsafe fn ensure_pool_vk_buffer(pool: *mut OuncePool) {
         | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
         | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
         | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if let Some((buf, mem)) = create_buffer(
-        (*pool).size as u64,
-        usage,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    ) {
+    if let Some((buf, mem, _)) = create_host_buffer((*pool).size as u64, usage) {
         let mut mapped = null_mut();
         if vkMapMemory(dev, mem, 0, (*pool).size as u64, 0, &mut mapped) == VK_SUCCESS {
+            let words = (*pool).size.div_ceil(4096).div_ceil(64);
+            (*pool).synced_pages.resize(words, 0);
+            (*pool).synced_pages.fill(0);
             (*pool).vk_buf = buf;
             (*pool).vk_mem = mem;
             (*pool).vk_sz = (*pool).size;
@@ -488,6 +694,315 @@ pub(crate) unsafe fn ensure_pool_vk_buffer(pool: *mut OuncePool) {
             vkFreeMemory(dev, mem, null());
         }
     }
+}
+
+pub(crate) unsafe fn pool_mark_dirty_pages(pool: *mut OuncePool, off: usize, len: usize) {
+    if pool.is_null() || len == 0 {
+        return;
+    }
+    let words = &mut (*pool).synced_pages;
+    if words.is_empty() {
+        return;
+    }
+    let first = off >> 12;
+    let last = off.saturating_add(len - 1) >> 12;
+    let max_pages = words.len() * 64;
+    if first >= max_pages {
+        return;
+    }
+    let end = last.min(max_pages - 1);
+    for p in first..=end {
+        words[p >> 6] &= !(1u64 << (p & 63));
+    }
+}
+
+pub(crate) unsafe fn pool_sync_pages_locked(pool: *mut OuncePool, poff: usize, len: usize) -> Option<(VkBuffer, u64)> {
+    if pool.is_null() || len == 0 || (*pool).cpu.is_null() || poff.saturating_add(len) > (*pool).size {
+        return None;
+    }
+    if (*pool).vk_buf == VK_NULL_HANDLE {
+        ensure_pool_vk_buffer(pool);
+    }
+    if (*pool).vk_buf == VK_NULL_HANDLE || (*pool).mapped.is_null() {
+        return None;
+    }
+    let pool_sz = (*pool).size;
+    let first_page = poff >> 12;
+    let last_page = (poff + len - 1) >> 12;
+    let words = &mut (*pool).synced_pages;
+    let mut p = first_page;
+    while p <= last_page {
+        let w = p >> 6;
+        let b = p & 63;
+        if w < words.len() && (words[w] & (1u64 << b)) != 0 {
+            p += 1;
+            continue;
+        }
+        let run_start = p;
+        while p <= last_page {
+            let cw = p >> 6;
+            let cb = p & 63;
+            if cw < words.len() {
+                if (words[cw] & (1u64 << cb)) != 0 {
+                    break;
+                }
+                words[cw] |= 1u64 << cb;
+            }
+            p += 1;
+        }
+        let byte_start = run_start << 12;
+        let byte_end = (p << 12).min(pool_sz);
+        if byte_end > byte_start {
+            core::ptr::copy_nonoverlapping(
+                (*pool).cpu.add(byte_start),
+                ((*pool).mapped as *mut u8).add(byte_start),
+                byte_end - byte_start,
+            );
+        }
+    }
+    Some(((*pool).vk_buf, poff as u64))
+}
+
+#[inline]
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+unsafe fn fast_hash_bytes_crc(data: &[u8]) -> u64 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    let (mut c0, mut c1, mut c2, mut c3) = (0x9E37_79B9u32, 0x7F4A_7C15u32, 0x517C_C1B7u32, 0x2722_0A95u32);
+    let mut chunks32 = data.chunks_exact(32);
+    for c in &mut chunks32 {
+        c0 = __crc32cd(c0, u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        c1 = __crc32cd(c1, u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]));
+        c2 = __crc32cd(c2, u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]));
+        c3 = __crc32cd(c3, u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]));
+    }
+    let mut chunks8 = chunks32.remainder().chunks_exact(8);
+    for c in &mut chunks8 {
+        c0 = __crc32cd(c0, u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+    }
+    for &b in chunks8.remainder() {
+        c1 = __crc32cb(c1, b);
+    }
+    let lo = (u64::from(c0) << 32) | u64::from(c1);
+    let hi = (u64::from(c2) << 32) | u64::from(c3);
+    let x = (lo ^ hi.rotate_left(17) ^ (data.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^ (x >> 33)
+}
+
+#[inline]
+pub(crate) fn fast_hash_bytes(data: &[u8]) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    unsafe {
+        fast_hash_bytes_crc(data)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        const MUL0: u64 = 0x9E37_79B9_7F4A_7C15;
+        const MUL1: u64 = 0xBF58_476D_1CE4_E5B9;
+        let (mut h0, mut h1, mut h2, mut h3) = (
+            (data.len() as u64).wrapping_mul(MUL0),
+            0x94D0_49BB_1331_11EBu64,
+            0xD6E8_FEB8_6659_FD93u64,
+            0xA5A3_564E_27F8_865Bu64,
+        );
+        let mut chunks32 = data.chunks_exact(32);
+        for c in &mut chunks32 {
+            let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+            let w2 = u64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]);
+            let w3 = u64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]);
+            h0 = (h0 ^ w0).rotate_left(27).wrapping_mul(MUL0);
+            h1 = (h1 ^ w1).rotate_left(29).wrapping_mul(MUL1);
+            h2 = (h2 ^ w2).rotate_left(31).wrapping_mul(MUL0);
+            h3 = (h3 ^ w3).rotate_left(33).wrapping_mul(MUL1);
+        }
+        let mut chunks8 = chunks32.remainder().chunks_exact(8);
+        for c in &mut chunks8 {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h0 = (h0 ^ w).rotate_left(27).wrapping_mul(MUL0);
+        }
+        let rem = chunks8.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h1 = (h1 ^ tail).rotate_left(27).wrapping_mul(MUL1);
+        }
+        let h = (h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47)).wrapping_mul(MUL0);
+        h ^ (h >> 33)
+    }
+}
+
+pub(crate) fn invalidate_static_buf_range(addr: u64, size: usize) {
+    if addr == 0 || size == 0 {
+        return;
+    }
+    WORK_STATE.lock().static_bufs.invalidate_range(addr, size);
+}
+
+pub(crate) unsafe fn alloc_const_buf_locked(
+    data: &[u8],
+    reserve: usize,
+    declared: usize,
+) -> Option<(VkBuffer, u64, u64)> {
+    let need = align_up_usize(reserve.max(data.len()).max(256), 256);
+    {
+        let mut ws = WORK_STATE.lock();
+        if let Some(slab) = ws.const_slabs.last_mut() {
+            if slab.off + need <= slab.cap && !slab.ptr.is_null() {
+                let off = slab.off;
+                if !data.is_empty() {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), slab.ptr.add(off), data.len());
+                }
+                slab.off += need;
+                let range = crate::ovk_vk::uniform_space::range(data.len(), declared, off, slab.cap);
+                return Some((slab.buf, off as u64, range));
+            }
+        }
+    }
+    let cap = CONST_SLAB_MIN_BYTES.max(need);
+    let dev = OVK_VK.lock().dev;
+    let (buf, mem, _) = create_host_buffer(cap as u64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)?;
+    let mut mapped = null_mut();
+    if vkMapMemory(dev, mem, 0, cap as u64, 0, &mut mapped) != VK_SUCCESS || mapped.is_null() {
+        vkDestroyBuffer(dev, buf, null());
+        vkFreeMemory(dev, mem, null());
+        return None;
+    }
+    let ptr = mapped as *mut u8;
+    core::ptr::write_bytes(ptr, 0, cap);
+    if !data.is_empty() {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    }
+    WORK_STATE.lock().const_slabs.push(ConstSlab { buf, mem, ptr, cap, off: need });
+    let range = crate::ovk_vk::uniform_space::range(data.len(), declared, 0, cap);
+    Some((buf, 0, range))
+}
+
+unsafe fn range_overlaps_gpu_writes(sc: &OvkSubmitCtx, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = addr.saturating_add(len);
+    if sc.shader_writes.iter().any(|&(wa, wl)| wa < end && addr < wa.saturating_add(wl)) {
+        return true;
+    }
+    if crate::ovk_vk::draw::GPU_WRITTEN_SSBOS_LEN.load(Ordering::Relaxed) > 0 {
+        let vk = OVK_VK.lock();
+        if vk.gpu_written_ssbos.iter().any(|r| r.overlaps_live(addr, len)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) unsafe fn try_bind_persistent_buf_locked(
+    sc: &OvkSubmitCtx,
+    gpu_addr: u64,
+    size: usize,
+    align: usize,
+) -> Option<(VkBuffer, u64, usize)> {
+    let (pool, poff, pavail) = find_pool_range_for_gpu(gpu_addr)?;
+    let len = if size == 0 || size > pavail { pavail } else { size };
+    if len == 0 || (*pool).cpu.is_null() || (align > 1 && !poff.is_multiple_of(align)) {
+        return None;
+    }
+    if ((*pool).flags & POOL_FLAG_CPU_UNCACHED) == 0 {
+        // Case A: page-synced sync covers whole 4 KiB pages, so reject if any shader write shares those pages.
+        let p_start = poff & !0xFFF;
+        let p_end = align_up_usize(poff.saturating_add(len), 4096).min((*pool).size);
+        let pg_addr = (*pool).gpu_base.saturating_add(p_start as u64);
+        let pg_len = p_end.saturating_sub(p_start) as u64;
+        if range_overlaps_gpu_writes(sc, pg_addr, pg_len) {
+            return None;
+        }
+        let (buf, off) = pool_sync_pages_locked(pool, poff, len)?;
+        return Some((buf, off, len));
+    }
+
+    if len < STATIC_BUF_MIN_BYTES || range_overlaps_gpu_writes(sc, gpu_addr, len as u64) {
+        return None;
+    }
+    let batch = {
+        let ws = WORK_STATE.lock();
+        let batch = ws.batch_gen;
+        if let Some(idx) = ws.static_bufs.find_slot(gpu_addr) {
+            let e = &ws.static_bufs.entries[idx];
+            if e.last_batch == batch && e.len >= len && e.synced && e.vk_buf != VK_NULL_HANDLE {
+                return Some((e.vk_buf, e.poff, len));
+            }
+        }
+        batch
+    };
+
+    let h = fast_hash_bytes(core::slice::from_raw_parts((*pool).cpu.add(poff), len));
+    let (need_sync, hit_buf, hit_off) = {
+        let mut ws = WORK_STATE.lock();
+        if let Some(e) = ws.static_bufs.get_mut_live(gpu_addr) {
+            if e.len == len && e.hash == h {
+                e.last_batch = batch;
+                e.stable_hits = e.stable_hits.saturating_add(1);
+                if e.stable_hits >= 2 {
+                    if e.synced && e.vk_buf != VK_NULL_HANDLE {
+                        (false, e.vk_buf, e.poff)
+                    } else {
+                        (true, VK_NULL_HANDLE, 0)
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                let new_end = gpu_addr.saturating_add(len as u64);
+                e.end = new_end;
+                e.len = len;
+                e.hash = h;
+                e.stable_hits = 1;
+                e.last_batch = batch;
+                e.synced = false;
+                e.vk_buf = VK_NULL_HANDLE;
+                e.poff = poff as u64;
+                ws.static_bufs.min_addr = ws.static_bufs.min_addr.min(gpu_addr);
+                ws.static_bufs.max_end = ws.static_bufs.max_end.max(new_end);
+                return None;
+            }
+        } else {
+            ws.static_bufs.upsert(StaticBufEntry {
+                gpu_addr,
+                end: gpu_addr.saturating_add(len as u64),
+                len,
+                hash: h,
+                stable_hits: 1,
+                last_batch: batch,
+                synced: false,
+                live: true,
+                vk_buf: VK_NULL_HANDLE,
+                poff: poff as u64,
+            });
+            return None;
+        }
+    };
+    if !need_sync {
+        return Some((hit_buf, hit_off, len));
+    }
+
+    ensure_pool_vk_buffer(pool);
+    let vk_buf = (*pool).vk_buf;
+    if vk_buf == VK_NULL_HANDLE || (*pool).mapped.is_null() {
+        return None;
+    }
+    core::ptr::copy_nonoverlapping((*pool).cpu.add(poff), ((*pool).mapped as *mut u8).add(poff), len);
+
+    let mut ws = WORK_STATE.lock();
+    if let Some(e) = ws.static_bufs.get_mut_live(gpu_addr) {
+        if e.len == len && e.hash == h && e.last_batch == batch {
+            e.vk_buf = vk_buf;
+            e.poff = poff as u64;
+            e.synced = true;
+            return Some((vk_buf, poff as u64, len));
+        }
+    }
+    None
 }
 
 /// Bytes of the Vulkan buffers that mirror the game's memory pools (for the boot watchdog line).
@@ -764,6 +1279,7 @@ pub(crate) unsafe fn work_acquire_slot_unlocked() -> usize {
     ws.upload_limit = ws.upload_base + half;
     ws.upload_off = ws.upload_base;
     ws.slices.clear();
+    ws.batch_gen = ws.batch_gen.wrapping_add(1).max(1);
     s
 }
 
@@ -782,6 +1298,7 @@ pub(crate) unsafe fn work_drain_unlocked() {
     ws.upload_limit = OVK_UPLOAD_CAP;
     ws.upload_off = 0;
     ws.slices.clear();
+    ws.batch_gen = ws.batch_gen.wrapping_add(1).max(1);
 }
 
 pub(crate) unsafe fn drain_work_all() {
@@ -1179,10 +1696,11 @@ pub(crate) unsafe fn init_resources() -> bool {
         return true;
     }
 
-    {
+    let mp = {
         let mut vk = OVK_VK.lock();
         vkGetPhysicalDeviceMemoryProperties(phys, &mut vk.mem_props);
-    }
+        vk.mem_props
+    };
 
     let mut work_cmds = [null_mut(); OVK_FIF];
     let cbai = VkCommandBufferAllocateInfo {
@@ -1218,14 +1736,21 @@ pub(crate) unsafe fn init_resources() -> bool {
         | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
         | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
         | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    let Some((up_buf, up_mem)) = create_buffer(
-        OVK_UPLOAD_CAP as u64,
-        up_usage,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    ) else {
+    let Some((up_buf, up_mem, up_flags)) = create_host_buffer(OVK_UPLOAD_CAP as u64, up_usage) else {
         kanso_shims_tls_exit(guard);
         return false;
     };
+    let mut mem_types_desc = alloc::string::String::new();
+    let mt_cnt = (mp.memoryTypeCount as usize).min(mp.memoryTypes.len());
+    for i in 0..mt_cnt {
+        use core::fmt::Write;
+        if i > 0 {
+            mem_types_desc.push(' ');
+        }
+        let mt = mp.memoryTypes[i];
+        let _ = write!(mem_types_desc, "{i}:0x{:x}@h{}", mt.propertyFlags, mt.heapIndex);
+    }
+    log_rust_locked(format_args!("[ouncevk] upload_buf mem_flags=0x{:x} mem_types=[{}]", up_flags, mem_types_desc));
     let mut up_ptr = null_mut();
     if vkMapMemory(dev, up_mem, 0, OVK_UPLOAD_CAP as u64, 0, &mut up_ptr) != VK_SUCCESS || up_ptr.is_null() {
         vkDestroyBuffer(dev, up_buf, null());
@@ -1596,6 +2121,17 @@ pub(crate) unsafe fn shutdown_resources() {
                 }
                 vkFreeMemory(dev, ws.cap_mem, null());
             }
+            for slab in ws.const_slabs.drain(..) {
+                if slab.buf != VK_NULL_HANDLE {
+                    vkDestroyBuffer(dev, slab.buf, null());
+                }
+                if slab.mem != VK_NULL_HANDLE {
+                    if !slab.ptr.is_null() {
+                        vkUnmapMemory(dev, slab.mem);
+                    }
+                    vkFreeMemory(dev, slab.mem, null());
+                }
+            }
         }
         *ws = WorkBufState::new();
     }
@@ -1661,5 +2197,104 @@ mod tests {
         cache.insert(0x1_0000_0000 + 10 * 0x10000, 4096, 0xABC00);
         assert_eq!(cache.keys.len(), keys_before);
         assert_eq!(cache.get(0x1_0000_0000 + 10 * 0x10000, 4096, 256), Some(0xABC00));
+    }
+
+    #[test]
+    fn fast_hash_bytes_is_deterministic_and_sensitive_to_every_byte() {
+        for len in [71usize, 259] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+            }
+            let base = fast_hash_bytes(&data);
+            assert_eq!(base, fast_hash_bytes(&data));
+            assert_ne!(base, fast_hash_bytes(&[]));
+            for i in 0..data.len() {
+                data[i] ^= 0x01;
+                assert_ne!(fast_hash_bytes(&data), base, "bit flip at byte {i} (len {len}) collided");
+                data[i] ^= 0x01;
+            }
+        }
+    }
+
+    #[test]
+    fn static_buf_cache_tracks_stable_hits_mutations_and_range_invalidation() {
+        let mut sc = StaticBufCache::new();
+        let entry = StaticBufEntry {
+            gpu_addr: 0x3_0000_0000,
+            end: 0x3_0000_2000,
+            len: 0x2000,
+            hash: 0x1122_3344_5566_7788,
+            stable_hits: 1,
+            last_batch: 1,
+            synced: false,
+            live: true,
+            vk_buf: VK_NULL_HANDLE,
+            poff: 0x100,
+        };
+        sc.upsert(entry);
+        assert_eq!(sc.live_count, 1);
+        let hit = sc.get_mut_live(0x3_0000_0000).expect("live entry");
+        hit.stable_hits = 2;
+        hit.synced = true;
+        assert_eq!(sc.get_mut_live(0x3_0000_0000).map(|e| e.synced), Some(true));
+
+        // Overlapping invalidation drops only affected entry.
+        sc.upsert(StaticBufEntry { gpu_addr: 0x3_0001_0000, end: 0x3_0001_1000, len: 0x1000, ..entry });
+        assert_eq!(sc.live_count, 2);
+        sc.invalidate_range(0x3_0000_1800, 0x100);
+        assert!(sc.get_mut_live(0x3_0000_0000).is_none());
+        assert!(sc.get_mut_live(0x3_0001_0000).is_some());
+        assert_eq!(sc.live_count, 1);
+    }
+
+    #[test]
+    fn pool_sync_and_dirty_pages_copies_only_dirty_4k_pages() {
+        let mut cpu = vec![0xAAu8; 4096 * 3];
+        let mut mapped = vec![0x00u8; 4096 * 3];
+        let fake_vk_buf = 0x1234usize as VkBuffer;
+        let mut pool = OuncePool {
+            in_use: true,
+            cpu: cpu.as_mut_ptr(),
+            mapped: mapped.as_mut_ptr() as *mut core::ffi::c_void,
+            size: cpu.len(),
+            vk_buf: fake_vk_buf,
+            vk_sz: cpu.len(),
+            synced_pages: vec![0u64; 1],
+            ..OuncePool::default()
+        };
+        unsafe {
+            // Initial sync on page 0 and page 2 leaves page 1 untouched.
+            assert!(pool_sync_pages_locked(&mut pool, 0, 128).is_some());
+            assert!(mapped[..4096].iter().all(|&b| b == 0xAA));
+            assert!(mapped[4096..8192].iter().all(|&b| b == 0x00));
+
+            // Subsequent sync skips already-synced page 0 even if cpu changed without dirtying.
+            cpu[0] = 0xBB;
+            assert!(pool_sync_pages_locked(&mut pool, 0, 128).is_some());
+            assert_eq!(mapped[0], 0xAA);
+
+            // Marking page 0 dirty causes next sync to copy the updated page.
+            pool_mark_dirty_pages(&mut pool, 0, 64);
+            assert!(pool_sync_pages_locked(&mut pool, 0, 128).is_some());
+            assert_eq!(mapped[0], 0xBB);
+        }
+    }
+
+    #[test]
+    fn find_pool_range_uses_sorted_pool_gpu_ranges() {
+        let ranges = [
+            (0x9_0000_0000, 0x9_0000_2000, 0),
+            (0x9_1000_0000, 0x9_1000_3000, 3),
+            (0x9_2000_0000, 0x9_2000_1000, 7),
+        ];
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x8_FFFF_F000), None);
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_0000_0000), Some((0x9_0000_0000, 0x9_0000_2000, 0)));
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_0000_1FFF), Some((0x9_0000_0000, 0x9_0000_2000, 0)));
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_0000_2000), None);
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_0500_0000), None);
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_1000_2800), Some((0x9_1000_0000, 0x9_1000_3000, 3)));
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_2000_0FFF), Some((0x9_2000_0000, 0x9_2000_1000, 7)));
+        assert_eq!(lookup_sorted_pool_range(&ranges, 0x9_2000_1000), None);
     }
 }

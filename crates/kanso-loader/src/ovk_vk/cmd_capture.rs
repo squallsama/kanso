@@ -1979,6 +1979,7 @@ pub(crate) unsafe fn write_capture<S: ByteSink + ?Sized>(
             notes.add(format_args!("program object 0x{key:x}: not in the program table"));
             continue;
         }
+        crate::ovk_vk::shader::resolve_program_shaders_locked(p);
         let prog = &*p;
         let stages = (prog.stage_count.max(0) as usize).min(prog.shaders.len());
         let mut rec = CapProgram {

@@ -462,6 +462,7 @@ unsafe extern "C" fn ovk_nvnPoolInitialize(pool_obj: *mut c_void, b: *const NvnP
             kanso_shims_tls_exit(guard);
         }
         invalidate_gpu_written_range(old_base, old_sz);
+        crate::ovk_vk::core::invalidate_static_buf_range(old_base, old_sz as usize);
     }
 
     let gpu_base = if is_virt {
@@ -474,18 +475,21 @@ unsafe extern "C" fn ovk_nvnPoolInitialize(pool_obj: *mut c_void, b: *const NvnP
         NEXT_POOL_GPU.fetch_add(aligned_sz, Ordering::Relaxed)
     };
 
-    let p_ptr: *mut OuncePool = {
+    let _p_ptr: *mut OuncePool = {
         let guard = kanso_shims_tls_enter();
         let ptr = {
             let mut tbl = NVN_TABLES.lock();
-            if let Some(existing) = tbl.pools.iter_mut().find(|p| p.in_use && p.key_obj == key) {
+            let (idx, ptr) = if let Some(at) = tbl.pools.iter().position(|p| p.in_use && p.key_obj == key) {
+                let existing = &mut tbl.pools[at];
                 existing.cpu = (*b).memory;
                 existing.size = sz;
                 existing.gpu_base = gpu_base;
                 existing.flags = (*b).flags;
                 existing.is_virtual = is_virt;
-                &mut **existing as *mut OuncePool
-            } else if let Some(free_slot) = tbl.pools.iter_mut().find(|p| !p.in_use) {
+                existing.synced_pages.clear();
+                (at, &mut **existing as *mut OuncePool)
+            } else if let Some(at) = tbl.pools.iter().position(|p| !p.in_use) {
+                let free_slot = &mut tbl.pools[at];
                 *free_slot.as_mut() = OuncePool {
                     in_use: true,
                     key_obj: key,
@@ -496,8 +500,9 @@ unsafe extern "C" fn ovk_nvnPoolInitialize(pool_obj: *mut c_void, b: *const NvnP
                     is_virtual: is_virt,
                     ..OuncePool::default()
                 };
-                &mut **free_slot as *mut OuncePool
+                (at, &mut **free_slot as *mut OuncePool)
             } else {
+                let at = tbl.pools.len();
                 let mut boxed = Box::new(OuncePool {
                     in_use: true,
                     key_obj: key,
@@ -510,20 +515,32 @@ unsafe extern "C" fn ovk_nvnPoolInitialize(pool_obj: *mut c_void, b: *const NvnP
                 });
                 let ptr = &mut *boxed as *mut OuncePool;
                 tbl.pools.push(boxed);
-                ptr
-            }
+                (at, ptr)
+            };
+            update_pool_gpu_ranges(&mut tbl, idx, is_virt, gpu_base, sz);
+            ptr
         };
         kanso_shims_tls_exit(guard);
         ptr
     };
 
     core::ptr::write_bytes(pool_obj, 0, 16);
-    if !is_virt && sz > 0 {
-        let guard = kanso_shims_tls_enter();
-        crate::ovk_vk::core::ensure_pool_vk_buffer(p_ptr);
-        kanso_shims_tls_exit(guard);
-    }
     1
+}
+
+fn update_pool_gpu_ranges(
+    tbl: &mut crate::ovk_types::OvkNvnTables,
+    idx: usize,
+    is_virt: bool,
+    gpu_base: u64,
+    size: usize,
+) {
+    tbl.pool_gpu_ranges.retain(|&(_, _, i)| i != idx);
+    if !is_virt && gpu_base != 0 && size > 0 {
+        let end = gpu_base.saturating_add(size as u64);
+        let pos = tbl.pool_gpu_ranges.partition_point(|&(b, _, _)| b < gpu_base);
+        tbl.pool_gpu_ranges.insert(pos, (gpu_base, end, idx));
+    }
 }
 
 fn invalidate_gpu_written_range(addr: u64, len: u64) {
@@ -556,10 +573,13 @@ unsafe extern "C" fn ovk_nvnPoolFinalize(pool_obj: *mut c_void) {
         kanso_shims_tls_exit(guard);
     }
     invalidate_gpu_written_range(old_base, old_sz);
+    crate::ovk_vk::core::invalidate_static_buf_range(old_base, old_sz as usize);
     let key = pool_obj as usize as u64;
     let mut tbl = NVN_TABLES.lock();
-    if let Some(slot) = tbl.pools.iter_mut().find(|slot| slot.in_use && slot.key_obj == key) {
-        slot.in_use = false;
+    if let Some(slot_idx) = tbl.pools.iter().position(|slot| slot.in_use && slot.key_obj == key) {
+        tbl.pools[slot_idx].in_use = false;
+        tbl.pools[slot_idx].synced_pages.clear();
+        tbl.pool_gpu_ranges.retain(|&(_, _, i)| i != slot_idx);
     }
 }
 
@@ -628,7 +648,9 @@ unsafe extern "C" fn ovk_nvnPoolFlush(pool_obj: *const c_void, off: i64, sz: isi
                 }
             }
         }
+        crate::ovk_vk::core::pool_mark_dirty_pages(p, off as usize, n);
         invalidate_gpu_written_range(gpu_base.saturating_add(f_start), n as u64);
+        crate::ovk_vk::core::invalidate_static_buf_range(gpu_base.saturating_add(f_start), n);
         if dirtied > 0 {
             crate::trace!(
                 kanso_vk::trace_chan::Channel::Texture,
@@ -840,7 +862,11 @@ unsafe extern "C" fn ovk_nvnBufFlush(buf: *const NvnBufferInline, off: i64, sz: 
     if !p.is_null() && avail > 0 {
         let n = (sz as usize).min(avail);
         armDCacheFlush(p as *mut c_void, n);
+        if let Some((pool, poff, _)) = crate::ovk_vk::core::find_pool_range_for_gpu(addr) {
+            crate::ovk_vk::core::pool_mark_dirty_pages(pool, poff, n);
+        }
         invalidate_gpu_written_range(addr, n as u64);
+        crate::ovk_vk::core::invalidate_static_buf_range(addr, n);
     }
 }
 

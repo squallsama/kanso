@@ -553,7 +553,8 @@ unsafe fn load_pipeline_cache_blob_locked(ppath: &str) -> Option<Vec<u8>> {
 }
 
 fn save_gate() -> SaveGate {
-    SaveGate::for_freq(arm_get_system_tick_freq().max(1))
+    let freq = arm_get_system_tick_freq().max(1);
+    SaveGate { quiet: freq * 4, max_wait: freq * 45, burst: 256, min_gap: freq * 15 }
 }
 
 fn pipe_cache_save_due() -> bool {

@@ -21,8 +21,16 @@ pub(crate) fn max_shader_binds_seen() -> u32 {
     MAX_SHADER_BINDS_SEEN.load(Ordering::Relaxed)
 }
 
+use crate::ovk_nvn::lookup::KeyIndex;
 use crate::ovk_nvn::{NVN_TABLES, OVK_VK};
-use crate::ovk_types::CachedShader;
+use crate::ovk_types::{CachedShader, OunceProgram};
+
+static SHADER_INDEX: KeyIndex = KeyIndex::new();
+
+#[inline]
+fn shader_hash_key(hash: &[u8; 8]) -> u64 {
+    u64::from_le_bytes(*hash)
+}
 use crate::shims::core::log_rust_locked;
 use crate::vk_ffi::{
     vkCreateDescriptorSetLayout, vkCreateShaderModule, vkDestroyDescriptorSetLayout, vkDestroyShaderModule,
@@ -54,9 +62,9 @@ pub fn resolve_spv_stage_and_bit(words: &[u32], fallback_stage: u8) -> (u8, u32)
 
 pub(crate) unsafe fn get_or_create_shader(_code_cpu: &[u8], hash: [u8; 8], _stage_hint: u8) -> *mut CachedShader {
     {
-        let mut tbl = NVN_TABLES.lock();
-        if let Some(found) = tbl.shaders.iter_mut().find(|s| s.in_use && s.hash == hash) {
-            return &mut **found as *mut CachedShader;
+        let tbl = NVN_TABLES.lock();
+        if let Some(at) = SHADER_INDEX.find(&tbl.shaders, shader_hash_key(&hash), |s| s.in_use && s.hash == hash) {
+            return &*tbl.shaders[at] as *const CachedShader as *mut CachedShader;
         }
     }
 
@@ -229,12 +237,12 @@ pub(crate) unsafe fn get_or_create_shader(_code_cpu: &[u8], hash: [u8; 8], _stag
     };
 
     let mut tbl = NVN_TABLES.lock();
-    if let Some(existing) = tbl.shaders.iter_mut().find(|s| s.in_use && s.hash == hash) {
+    if let Some(at) = SHADER_INDEX.find(&tbl.shaders, shader_hash_key(&hash), |s| s.in_use && s.hash == hash) {
         if dsl != empty_dsl && dsl != VK_NULL_HANDLE {
             vkDestroyDescriptorSetLayout(dev, dsl, null());
         }
         vkDestroyShaderModule(dev, module, null());
-        return &mut **existing as *mut CachedShader;
+        return &mut *tbl.shaders[at] as *mut CachedShader;
     }
     let mut boxed = Box::new(CachedShader {
         in_use: true,
@@ -252,6 +260,27 @@ pub(crate) unsafe fn get_or_create_shader(_code_cpu: &[u8], hash: [u8; 8], _stag
     let ptr = &mut *boxed as *mut CachedShader;
     tbl.shaders.push(boxed);
     ptr
+}
+
+pub(crate) unsafe fn resolve_program_shaders_locked(prog: *mut OunceProgram) {
+    if prog.is_null() || (*prog).shaders_resolved {
+        return;
+    }
+    let cnt = (*prog).stage_count.clamp(0, 6) as usize;
+    for i in 0..cnt {
+        let hash = (*prog).hashes[i];
+        if hash == [0u8; 8] || !(*prog).shaders[i].is_null() {
+            continue;
+        }
+        let st = (*prog).stage_types[i];
+        let cs = get_or_create_shader(&[], hash, st);
+        (*prog).shaders[i] = cs;
+        if !cs.is_null() {
+            (*prog).modules[i] = (*cs).module;
+            (*prog).stage_types[i] = (*cs).stage;
+        }
+    }
+    (*prog).shaders_resolved = true;
 }
 
 pub(crate) unsafe fn destroy_shader_cache_locked() {
@@ -316,5 +345,28 @@ mod tests {
         assert_eq!(resolve_spv_stage_and_bit(&[], 1), (1, VK_SHADER_STAGE_FRAGMENT_BIT));
         assert_eq!(resolve_spv_stage_and_bit(&[], 2), (5, VK_SHADER_STAGE_COMPUTE_BIT));
         assert_eq!(resolve_spv_stage_and_bit(&[], 3), (2, VK_SHADER_STAGE_GEOMETRY_BIT));
+    }
+
+    #[test]
+    fn resolve_program_shaders_fast_path_skips_resolved_or_empty_programs() {
+        unsafe {
+            resolve_program_shaders_locked(core::ptr::null_mut());
+            let mut p = OunceProgram {
+                in_use: true,
+                stage_count: 2,
+                stage_types: [0, 1, 0, 0, 0, 0],
+                hashes: [[1; 8], [2; 8], [0; 8], [0; 8], [0; 8], [0; 8]],
+                shaders_resolved: true,
+                ..OunceProgram::default()
+            };
+            resolve_program_shaders_locked(&mut p);
+            assert!(p.shaders[0].is_null());
+
+            // Unresolved program with zero hashes resolves to true without touching OVK_VK.
+            p.shaders_resolved = false;
+            p.hashes = [[0; 8]; 6];
+            resolve_program_shaders_locked(&mut p);
+            assert!(p.shaders_resolved);
+        }
     }
 }

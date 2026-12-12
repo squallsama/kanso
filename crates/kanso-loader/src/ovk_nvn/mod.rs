@@ -35,6 +35,7 @@ pub static NVN_TABLES: SpinLock<OvkNvnTables> = SpinLock::new_ranked(OvkNvnTable
 /// Where a texture and a program were found last. Read and written with `NVN_TABLES` held.
 static TEXTURE_INDEX: lookup::KeyIndex = lookup::KeyIndex::new();
 static PROGRAM_INDEX: lookup::KeyIndex = lookup::KeyIndex::new();
+static POOL_INDEX: lookup::KeyIndex = lookup::KeyIndex::new();
 /// Where a command buffer was found last. Read without a lock, written with `NVN_TABLES` held.
 static CB_INDEX: cb_index::CbIndex = cb_index::CbIndex::new();
 
@@ -232,7 +233,10 @@ pub(crate) unsafe fn ovk_find_pool(key: *const c_void) -> *mut OuncePool {
     }
     let k = key as usize as u64;
     let mut tbl = NVN_TABLES.lock();
-    tbl.pools.iter_mut().find(|p| p.in_use && p.key_obj == k).map(|p| &mut **p as *mut OuncePool).unwrap_or(null_mut())
+    POOL_INDEX
+        .find(&tbl.pools, k, |p| p.in_use && p.key_obj == k)
+        .map(|at| &mut *tbl.pools[at] as *mut OuncePool)
+        .unwrap_or(null_mut())
 }
 
 pub(crate) unsafe fn ovk_find_texture(key: *const c_void) -> *mut OunceTexture {
@@ -405,6 +409,21 @@ pub(crate) unsafe fn ovk_cpu_ptr_range(gpu_addr: u64, out_avail: *mut usize) -> 
                 }
             }
         }
+        if let Some((base, _, i)) = crate::ovk_vk::core::lookup_sorted_pool_range(&tbl.pool_gpu_ranges, gpu_addr) {
+            if let Some(p) = tbl.pools.get(i) {
+                if p.in_use && !p.is_virtual && !p.cpu.is_null() && p.gpu_base == base && p.size != 0 {
+                    LAST_CPU_POOL_IDX.store(i, Ordering::Relaxed);
+                    let off = (gpu_addr - p.gpu_base) as usize;
+                    let (ptr, avail) =
+                        read_guard::check(gpu_addr, p.cpu.add(off), p.size - off, read_guard::Source::Pool);
+                    if !out_avail.is_null() {
+                        *out_avail = avail;
+                    }
+                    return ptr;
+                }
+            }
+        }
+        #[cfg(test)]
         for (i, p) in tbl.pools.iter().enumerate() {
             if !p.in_use || p.is_virtual || p.cpu.is_null() || p.gpu_base == 0 || p.size == 0 {
                 continue;

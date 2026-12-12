@@ -37,6 +37,7 @@ pub struct OuncePool {
     pub mapped: *mut c_void,
     pub host_visible: bool,
     pub is_virtual: bool,
+    pub synced_pages: Vec<u64>,
 }
 
 unsafe impl Send for OuncePool {}
@@ -56,6 +57,7 @@ impl Default for OuncePool {
             mapped: core::ptr::null_mut(),
             host_visible: false,
             is_virtual: false,
+            synced_pages: Vec::new(),
         }
     }
 }
@@ -271,6 +273,11 @@ pub struct OunceProgram {
     pub modules: [VkShaderModule; 6],
     pub shaders: [*mut CachedShader; 6],
     pub c1_data: [Vec<u8>; 6],
+    pub shaders_resolved: bool,
+    pub c1_buf: [VkBuffer; 6],
+    pub c1_off: [u64; 6],
+    pub c1_range: [u64; 6],
+    pub c1_alloc_len: [usize; 6],
 }
 
 unsafe impl Send for OunceProgram {}
@@ -286,6 +293,11 @@ impl Default for OunceProgram {
             modules: [VK_NULL_HANDLE; 6],
             shaders: [core::ptr::null_mut(); 6],
             c1_data: [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            shaders_resolved: true,
+            c1_buf: [VK_NULL_HANDLE; 6],
+            c1_off: [0; 6],
+            c1_range: [0; 6],
+            c1_alloc_len: [0; 6],
         }
     }
 }
@@ -768,6 +780,7 @@ impl Default for OvkVkCore {
 /// Global pointer-stable NVN object tables (dynamic `Vec<Box<T>>` / `BTreeMap`, zero fixed caps!).
 pub struct OvkNvnTables {
     pub pools: Vec<Box<OuncePool>>,
+    pub pool_gpu_ranges: Vec<(u64, u64, usize)>,
     pub textures: Vec<Box<OunceTexture>>,
     pub shaders: Vec<Box<CachedShader>>,
     pub programs: Vec<Box<OunceProgram>>,
@@ -794,6 +807,7 @@ impl OvkNvnTables {
     pub const fn new() -> Self {
         Self {
             pools: Vec::new(),
+            pool_gpu_ranges: Vec::new(),
             textures: Vec::new(),
             shaders: Vec::new(),
             programs: Vec::new(),

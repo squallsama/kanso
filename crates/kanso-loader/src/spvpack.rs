@@ -466,6 +466,53 @@ impl Sha256 {
     }
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+        unsafe {
+            Self::compress_hw(state, block);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        Self::compress_scalar(state, block);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    unsafe fn compress_hw(state: &mut [u32; 8], block: &[u8; 64]) {
+        use core::arch::aarch64::{
+            vaddq_u32, vld1q_u32, vld1q_u8, vrev32q_u8, vreinterpretq_u32_u8, vsha256h2q_u32, vsha256hq_u32,
+            vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+        let abcd_init = vld1q_u32(state.as_ptr());
+        let efgh_init = vld1q_u32(state.as_ptr().add(4));
+        let mut abcd = abcd_init;
+        let mut efgh = efgh_init;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+        for r in 0..16 {
+            let k = vld1q_u32(SHA256_K.as_ptr().add(r * 4));
+            let tmp = vaddq_u32(m0, k);
+            let abcd_prev = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, tmp);
+            efgh = vsha256h2q_u32(efgh, abcd_prev, tmp);
+            let next = if r < 12 {
+                let su0 = vsha256su0q_u32(m0, m1);
+                vsha256su1q_u32(su0, m2, m3)
+            } else {
+                m0
+            };
+            m0 = m1;
+            m1 = m2;
+            m2 = m3;
+            m3 = next;
+        }
+
+        vst1q_u32(state.as_mut_ptr(), vaddq_u32(abcd, abcd_init));
+        vst1q_u32(state.as_mut_ptr().add(4), vaddq_u32(efgh, efgh_init));
+    }
+
+    fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (dst, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
             *dst = u32::from_be_bytes(*chunk);
@@ -579,24 +626,26 @@ pub fn compute_nvn_stage_key(
     code_slice_fn: impl FnOnce(usize) -> Option<&'static [u8]>,
 ) -> Option<[u8; 8]> {
     let is_nvn2 = control_head[..4] == NVN2_MAGIC && control_head[4..8] == [0xc9, 0, 0, 0];
-    let (key_bytes, code_len) = if is_nvn2 {
-        let mut kb = control_head.to_vec();
-        kb[0x30..0x34].fill(0);
-        (kb, rd32(control_head, 0x44))
+    let mut stack_kb;
+    let sec_vec;
+    let (key_bytes, code_len): (&[u8], u32) = if is_nvn2 {
+        stack_kb = *control_head;
+        stack_kb[0x30..0x34].fill(0);
+        (&stack_kb, rd32(control_head, 0x44))
     } else {
         let own = rd32(control_head, 0x20) as usize;
         let sec_len = if (0x760..NVN1_KEY_MAX).contains(&own) { own } else { NVN1_KEY_MAX };
-        let sec = control_full_fn(sec_len)?;
-        let clen = if sec.len() >= 0x708 { rd32(&sec, 0x704) } else { 0 };
-        (sec, clen)
+        sec_vec = control_full_fn(sec_len)?;
+        let clen = if sec_vec.len() >= 0x708 { rd32(&sec_vec, 0x704) } else { 0 };
+        (&sec_vec, clen)
     };
 
     if code_gpu_addr != 0 && code_len > 0 && code_len < CODE_LIMIT {
         if let Some(code) = code_slice_fn(code_len as usize) {
-            return Some(compute_shader_key(&key_bytes, code));
+            return Some(compute_shader_key(key_bytes, code));
         }
     }
-    Some(compute_shader_key(&key_bytes, &[]))
+    Some(compute_shader_key(key_bytes, &[]))
 }
 
 #[cfg(test)]
@@ -619,6 +668,28 @@ mod tests {
             0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
         ];
         assert_eq!(d, expected);
+
+        let multi = sha256_two(b"abcdbcdecdefdefgefghfghighijhijk", b"ijkljklmklmnlmnomnopnopq");
+        let expected_multi: [u8; 32] = [
+            0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39, 0xa3, 0x3c,
+            0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+        ];
+        assert_eq!(multi, expected_multi);
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+        {
+            let mut st_hw = Sha256::new().state;
+            let mut st_sw = st_hw;
+            let mut blk = [0u8; 64];
+            for step in 0..16u8 {
+                for (i, b) in blk.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(17).wrapping_add(step);
+                }
+                unsafe { Sha256::compress_hw(&mut st_hw, &blk) };
+                Sha256::compress_scalar(&mut st_sw, &blk);
+                assert_eq!(st_hw, st_sw, "HW SHA-256 diverged from scalar at block {step}");
+            }
+        }
     }
 
     const H_A: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
