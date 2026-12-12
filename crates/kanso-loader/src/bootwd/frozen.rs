@@ -7,6 +7,27 @@
 //! speed, and logs a thread whose registers did not change for [`FROZEN_MS`] ms while it is not in a kernel call:
 //! its registers, the instructions at its pc, its callers, and which of its registers point at no memory, to
 //! `sdmc:/kanso/wd_frozen.log`.
+//!
+//! A thread that faulted may also refuse to be paused, and then its registers cannot be read (Ori, run
+//! 2026-12-11-ori3: rc=0xfa01 for both). So the watch keeps each thread's last good sample and logs it with a
+//! refusal: where the thread was at most [`STEP_MS`] ms before, and the code addresses on its stack below and
+//! above that sp as they are now, which hold the frames of the calls it made since. A closed handle (rc=0xe401,
+//! a thread that ended and was closed) is logged in one short line and not counted, so that threads which end
+//! normally cannot use up the reports (run 2026-12-09-ssbu18: eight such lines and then no more reports).
+//!
+//! Run 2026-12-12-ssbu49 (Smash dies when "Smash" is chosen in its menu) logged no thread at all, so this watch
+//! now also:
+//! - logs a refusal at once, not after [`FROZEN_MS`] ms, in case the process ends sooner;
+//! - counts a thread as waiting in the kernel only when its pc is the `svc` itself (as every waiting thread shows
+//!   on Switch 2); a pc right after an `svc` is a thread that came back and stopped there, for example on a
+//!   store of the call's result through a bad pointer;
+//! - writes a line each second with how many threads it paused and how many refused, so the log shows how long
+//!   the watch ran and what it saw.
+//!
+//! Run 2026-12-12-ssbu50 showed the watch alive until about a second before the end and still no frozen or
+//! refusing thread: the process is most likely ended within one step after the fault. So each step also writes
+//! every listed thread that is not waiting in the kernel (pc, lr and callers) to `sdmc:/kanso/wd_trail.log`. The
+//! last step in that file gives where each running thread was at most [`STEP_MS`] ms before the end.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +42,37 @@ const STEP_MS: u64 = 20;
 /// How long a thread must stay unchanged outside a kernel call to be logged.
 const FROZEN_MS: u64 = 200;
 /// Threads logged at most.
-const MAX_REPORTS: u32 = 8;
+const MAX_REPORTS: u32 = 16;
+/// Refusals logged at most; they do not end the watch.
+const MAX_REFUSAL_REPORTS: u32 = 32;
+/// Short lines for closed handles at most.
+const MAX_CLOSED_LINES: u32 = 32;
+/// The kernel's answer for a closed handle.
+const RC_INVALID_HANDLE: u32 = 0xe401;
+/// How far below the last sampled sp the stack is scanned for the frames of later calls.
+const BELOW_SP: u64 = 0x1000;
+/// Code addresses logged at most per scan.
+const SCAN_CODE: usize = 32;
+
+/// One step of the trail; only the watchdog thread touches it.
+static mut TRAIL: StackBuf<16384> = StackBuf::new();
+
+/// A thread's last good sample: when it was taken and the registers that locate the thread.
+#[derive(Clone, Copy, Default)]
+struct Last {
+    at_ms: u64,
+    pc: u64,
+    lr: u64,
+    sp: u64,
+    fp: u64,
+    x: [u64; 29],
+    frames: [u64; 12],
+    n_frames: usize,
+}
+
+/// The last good sample of each thread; only the watchdog thread touches it.
+static mut LAST: [Last; MAX_THREADS] =
+    [Last { at_ms: 0, pc: 0, lr: 0, sp: 0, fp: 0, x: [0; 29], frames: [0; 12], n_frames: 0 }; MAX_THREADS];
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -114,6 +165,55 @@ unsafe fn report(out: &mut StackBuf<4096>, handle: u32, ctx: &ThreadContext, fro
     }
 }
 
+/// The code addresses in the words from `from` to `to` (inside the memory block of `from`), each with its offset
+/// from `base`.
+unsafe fn scan_code(from: u64, to: u64, base: u64, out: &mut [(u64, i64); SCAN_CODE]) -> usize {
+    let from = from & !7;
+    let mut block = MemoryInfo::default();
+    let mut pi = 0u32;
+    if from == 0 || svcQueryMemory(&mut block, &mut pi, from) != 0 || block.perm & 1 == 0 {
+        return 0;
+    }
+    let end = to.min(block.addr + block.size);
+    let mut seen = MemoryInfo::default();
+    let mut n = 0;
+    let mut at = from;
+    while at + 8 <= end && n < out.len() {
+        let word = super::return_address(core::ptr::read_volatile(at as *const u64));
+        if super::is_code(word, &mut seen) {
+            out[n] = (word, at.wrapping_sub(base) as i64);
+            n += 1;
+        }
+        at += 8;
+    }
+    n
+}
+
+/// Writes a thread's last good sample and the code on its stack around that sp, as it is now.
+unsafe fn report_last(out: &mut StackBuf<4096>, last: &Last, now_ms: u64) {
+    if last.sp == 0 {
+        let _ = writeln!(out, "  no good sample of this thread");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  last good sample {} ms before: pc=0x{:x} lr=0x{:x} sp=0x{:x} fp=0x{:x} ret={:x?}",
+        now_ms.saturating_sub(last.at_ms),
+        last.pc,
+        super::return_address(last.lr),
+        last.sp,
+        last.fp,
+        &last.frames[..last.n_frames]
+    );
+    let _ = writeln!(out, "  x0..x28 then={:x?}", &last.x);
+    let mut code = [(0u64, 0i64); SCAN_CODE];
+    let below = last.sp.saturating_sub(BELOW_SP);
+    let k = scan_code(below, last.sp, last.sp, &mut code);
+    let _ = writeln!(out, "  code on the stack now, below that sp (addr, offset): {:x?}", &code[..k]);
+    let k = scan_code(last.sp, last.sp + 0x2000, last.sp, &mut code);
+    let _ = writeln!(out, "  code on the stack now, from that sp up (addr, offset): {:x?}", &code[..k]);
+}
+
 /// Runs the watch until the process ends, when it is armed. Call from the watchdog thread after the first frame.
 ///
 /// # Safety
@@ -131,16 +231,39 @@ pub unsafe fn watch_if_armed() {
             return;
         }
     };
-    log_rust(format_args!("[boot-wd] frozen watch: running, reports go to sdmc:/kanso/wd_frozen.log"));
+    let mut trail_file = super::rawfile::RawFile::create(c"/kanso/wd_trail.log").ok();
+    log_rust(format_args!(
+        "[boot-wd] frozen watch: running, reports go to sdmc:/kanso/wd_frozen.log, the trail to sdmc:/kanso/wd_trail.log ({})",
+        if trail_file.is_some() { "open" } else { "cannot make it" }
+    ));
+    let trail = &mut *core::ptr::addr_of_mut!(TRAIL);
     let mut out = StackBuf::<4096>::new();
     let freq = arm_get_system_tick_freq().max(1);
     let mut tracks = [Track::default(); MAX_THREADS];
     let mut refusals = [Track::default(); MAX_THREADS];
     let mut ctx = core::mem::MaybeUninit::<ThreadContext>::zeroed();
     let mut reports = 0u32;
+    let mut closed_lines = 0u32;
+    let mut refusal_reports = 0u32;
+    let start_ms = arm_get_system_tick() * 1000 / freq;
+    let mut refusal_logged = [false; MAX_THREADS];
+    let (mut paused_ok, mut refused, mut last_alive_ms) = (0u32, 0u32, start_ms);
     while reports < MAX_REPORTS {
+        let tick_ms = arm_get_system_tick() * 1000 / freq;
+        if tick_ms.saturating_sub(last_alive_ms) >= 1000 {
+            out.clear();
+            let n = super::N_THREADS.load(Ordering::Acquire).min(MAX_THREADS);
+            let _ = writeln!(
+                out,
+                "{} ms: alive, {n} threads listed, paused {paused_ok} times, refused {refused} times since the last line",
+                tick_ms - start_ms
+            );
+            let _ = file.write(out.as_bytes());
+            (paused_ok, refused, last_alive_ms) = (0, 0, tick_ms);
+        }
         svcSleepThread((STEP_MS * 1_000_000) as i64);
         let n = super::N_THREADS.load(Ordering::Acquire).min(MAX_THREADS);
+        trail.clear();
         for i in 0..n {
             let track = &mut tracks[i];
             let h = super::THREADS[i].load(Ordering::Acquire);
@@ -154,23 +277,41 @@ pub unsafe fn watch_if_armed() {
                 // refused for long enough.
                 drop(section);
                 let now_ms = arm_get_system_tick() * 1000 / freq;
-                if refusals[i].step(u64::from(pause_rc), false, now_ms) {
-                    let ctx_rc = get_thread_context3(ctx.as_mut_ptr(), h);
+                refused += 1;
+                let _ = refusals[i].step(u64::from(pause_rc), false, now_ms);
+                if !refusal_logged[i] && refusal_reports < MAX_REFUSAL_REPORTS {
+                    refusal_logged[i] = true;
                     out.clear();
+                    let refused_ms = now_ms - refusals[i].since_ms;
+                    let at_ms = now_ms - start_ms;
+                    if pause_rc == RC_INVALID_HANDLE {
+                        if closed_lines < MAX_CLOSED_LINES {
+                            closed_lines += 1;
+                            let _ = writeln!(
+                                out,
+                                "{at_ms} ms: thread 0x{h:x} handle closed (rc=0x{pause_rc:x}), not counted"
+                            );
+                            let _ = file.write(out.as_bytes());
+                        }
+                        continue;
+                    }
+                    let ctx_rc = get_thread_context3(ctx.as_mut_ptr(), h);
                     let _ = writeln!(
                         out,
-                        "thread 0x{h:x} refused to pause for {} ms: rc=0x{pause_rc:x}; reading its registers anyway: rc=0x{ctx_rc:x}",
-                        now_ms - refusals[i].since_ms
+                        "{at_ms} ms: thread 0x{h:x} refused to pause for {refused_ms} ms: rc=0x{pause_rc:x}; reading its registers anyway: rc=0x{ctx_rc:x}",
                     );
                     if ctx_rc == 0 {
                         report(&mut out, h, ctx.assume_init_ref(), 0);
                     }
+                    report_last(&mut out, &(*core::ptr::addr_of!(LAST))[i], now_ms);
                     let _ = file.write(out.as_bytes());
-                    reports += 1;
+                    refusal_reports += 1;
                 }
                 continue;
             }
             refusals[i] = Track::default();
+            refusal_logged[i] = false;
+            paused_ok += 1;
             let ok = get_thread_context3(ctx.as_mut_ptr(), h) == 0;
             let _ = set_thread_activity(h, false);
             drop(section);
@@ -178,10 +319,28 @@ pub unsafe fn watch_if_armed() {
                 continue;
             }
             let c = ctx.assume_init_ref();
-            // A waiting thread's pc is the `svc` itself on Switch 2 (run 2026-12-09-ssbu15: every thread in Kanso's
-            // SVC stubs was reported), elsewhere the word after it.
-            let in_kernel = read_u32(c.pc).is_some_and(is_svc) || read_u32(c.pc.wrapping_sub(4)).is_some_and(is_svc);
             let now_ms = arm_get_system_tick() * 1000 / freq;
+            {
+                let last = &mut (*core::ptr::addr_of_mut!(LAST))[i];
+                let mut frames = [0u64; 12];
+                let k = frame_chain(c, &mut frames);
+                *last = Last { at_ms: now_ms, pc: c.pc, lr: c.lr, sp: c.sp, fp: c.fp, x: c.x, frames, n_frames: k };
+            }
+            // A waiting thread's pc is the `svc` itself on Switch 2 (run 2026-12-09-ssbu15: every thread in Kanso's
+            // SVC stubs was reported before this check). A pc right after an `svc` is a thread that is back from
+            // the kernel, so it is not counted as waiting.
+            let in_kernel = read_u32(c.pc).is_some_and(is_svc);
+            if !in_kernel {
+                let last = &(*core::ptr::addr_of!(LAST))[i];
+                let _ = writeln!(
+                    trail,
+                    "{} {h:x} pc={:x} lr={:x} ret={:x?}",
+                    now_ms - start_ms,
+                    c.pc,
+                    super::return_address(c.lr),
+                    &last.frames[..last.n_frames.min(6)]
+                );
+            }
             if track.step(fingerprint(c), in_kernel, now_ms) {
                 out.clear();
                 report(&mut out, h, c, now_ms - track.since_ms);
@@ -189,9 +348,19 @@ pub unsafe fn watch_if_armed() {
                 reports += 1;
             }
         }
+        if let Some(f) = trail_file.as_mut() {
+            if !trail.as_bytes().is_empty() {
+                let _ = f.write(trail.as_bytes());
+            }
+        }
     }
     file.close();
-    log_rust(format_args!("[boot-wd] frozen watch: {reports} threads logged, done"));
+    if let Some(f) = trail_file {
+        f.close();
+    }
+    log_rust(format_args!(
+        "[boot-wd] frozen watch: {reports} frozen threads and {refusal_reports} refusals logged, done"
+    ));
 }
 
 #[cfg(test)]

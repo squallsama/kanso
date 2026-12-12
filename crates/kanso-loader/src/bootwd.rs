@@ -466,6 +466,32 @@ fn exc_stage_check(t_ms: u32, last: &mut u32) {
 /// How often the heartbeat thread writes the title's record files once the measurement is over.
 const RECORD_EVERY_NS: i64 = 5_000_000_000;
 
+/// Highest number of own SVC stacks seen in use, and the fallback count last logged.
+static OWN_MAX_USED: AtomicUsize = AtomicUsize::new(0);
+static OWN_FALLBACKS_LOGGED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Logs the use of the 32 own SVC stacks when it reaches a new high or when calls ran on the caller's stack
+/// because all were taken (`kanso_own_fallbacks`): such a call runs Kanso's dispatch on a game thread's stack,
+/// which may be too small for it (a data abort with no report; Super Smash Bros. Ultimate, 2026-12-12).
+fn log_own_stacks() {
+    use crate::svc::entry_asm::{kanso_own_fallbacks, kanso_own_used};
+    // SAFETY: plain reads of bytes and a word that the SVC entry changes atomically.
+    let (used, fallbacks) = unsafe {
+        let slots = &*core::ptr::addr_of!(kanso_own_used);
+        let used = slots.iter().filter(|b| core::ptr::read_volatile(*b) != 0).count();
+        (used, core::ptr::read_volatile(core::ptr::addr_of!(kanso_own_fallbacks)))
+    };
+    let prev = OWN_MAX_USED.fetch_max(used, Ordering::Relaxed);
+    let max = prev.max(used);
+    let new_high = used > prev && used >= 8;
+    let before = OWN_FALLBACKS_LOGGED.swap(fallbacks, Ordering::Relaxed);
+    if fallbacks != before || new_high {
+        crate::shims::core::log_raw(format_args!(
+            "[own] SVC stacks in use now={used} of 32, highest={max}; calls on the caller's stack so far={fallbacks}"
+        ));
+    }
+}
+
 unsafe extern "C" fn heartbeat(_arg: *mut c_void) {
     let (mut held_by, mut held_ticks, mut dumps) = (0usize, 0u32, 0u32);
     let mut hook_lost = false;
@@ -483,6 +509,9 @@ unsafe extern "C" fn heartbeat(_arg: *mut c_void) {
         // Test mode: the first-frame and end lines, and the result write when the test ends.
         crate::autotest::on_heartbeat();
         crate::movie_trace::flush();
+        // Unreadable game memory that the read guard kept from Kanso's reads (`sdmc:/kanso/guard_reads`).
+        crate::ovk_nvn::read_guard::log_new(&mut |a| crate::shims::core::log_raw(a));
+        log_own_stacks();
         // The crash hook: once, when its slot no longer names the crash entry.
         if let Some((now, ok)) = crate::exc::hook_check() {
             if !ok && !hook_lost {

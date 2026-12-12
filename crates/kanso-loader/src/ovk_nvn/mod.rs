@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod fin_trace;
 pub mod lookup;
 pub(crate) mod pool_unmap;
+pub(crate) mod read_guard;
 pub mod tex;
 
 use alloc::collections::BTreeMap;
@@ -395,10 +396,12 @@ pub(crate) unsafe fn ovk_cpu_ptr_range(gpu_addr: u64, out_avail: *mut usize) -> 
                 let end = p.gpu_base.saturating_add(p.size as u64);
                 if gpu_addr >= p.gpu_base && gpu_addr < end {
                     let off = (gpu_addr - p.gpu_base) as usize;
+                    let (ptr, avail) =
+                        read_guard::check(gpu_addr, p.cpu.add(off), p.size - off, read_guard::Source::Pool);
                     if !out_avail.is_null() {
-                        *out_avail = p.size - off;
+                        *out_avail = avail;
                     }
-                    return p.cpu.add(off);
+                    return ptr;
                 }
             }
         }
@@ -410,14 +413,16 @@ pub(crate) unsafe fn ovk_cpu_ptr_range(gpu_addr: u64, out_avail: *mut usize) -> 
             if gpu_addr >= p.gpu_base && gpu_addr < end {
                 LAST_CPU_POOL_IDX.store(i, Ordering::Relaxed);
                 let off = (gpu_addr - p.gpu_base) as usize;
+                let (ptr, avail) = read_guard::check(gpu_addr, p.cpu.add(off), p.size - off, read_guard::Source::Pool);
                 if !out_avail.is_null() {
-                    *out_avail = p.size - off;
+                    *out_avail = avail;
                 }
-                return p.cpu.add(off);
+                return ptr;
             }
         }
     }
     if let Some((ptr, avail)) = with_global_vspace(|vs| vs.resolve_cpu_ptr(gpu_addr)) {
+        let (ptr, avail) = read_guard::check(gpu_addr, ptr, avail, read_guard::Source::Vspace);
         if !out_avail.is_null() {
             *out_avail = avail;
         }

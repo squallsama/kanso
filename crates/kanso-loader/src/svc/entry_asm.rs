@@ -62,6 +62,13 @@ core::arch::global_asm!(
     add x10, x10, #1
     cmp x10, #OWN_STACKS
     b.ne 10b
+    // All own stacks are taken: the call runs on the caller's stack. Counted for the heartbeat.
+    adrp x10, kanso_own_fallbacks
+    add x10, x10, :lo12:kanso_own_fallbacks
+15: ldxr x11, [x10]
+    add x11, x11, #1
+    stxr w12, x11, [x10]
+    cbnz w12, 15b
     SAVE_Q
     bl \fn
     RESTORE_Q
@@ -92,6 +99,11 @@ kanso_own_stacks:
     .type kanso_own_used, %object
 kanso_own_used:
     .space OWN_STACKS
+    .balign 8
+    .global kanso_own_fallbacks
+    .type kanso_own_fallbacks, %object
+kanso_own_fallbacks:
+    .space 8
 
     .section .text.kanso_svc_entry, "ax", %progbits
     .balign 4
@@ -193,6 +205,8 @@ kanso_call_on_big_stack:
 unsafe extern "C" {
     pub static kanso_own_stacks: [u8; 32 * 65536];
     pub static kanso_own_used: [u8; 32];
+    /// SVC calls that found every own stack taken and ran on the caller's stack.
+    pub static kanso_own_fallbacks: u64;
     pub static kanso_nvk_stack: [u8; 1 << 20];
     pub static kanso_svc_stubs: [u32; 0xC0 * 2];
     pub fn kanso_svc_entry();
@@ -207,6 +221,8 @@ mod host_asm_stubs {
     pub static kanso_own_stacks: [u8; 64] = [0; 64];
     #[unsafe(no_mangle)]
     pub static kanso_own_used: [u8; 32] = [0; 32];
+    #[unsafe(no_mangle)]
+    pub static kanso_own_fallbacks: u64 = 0;
     #[unsafe(no_mangle)]
     pub static kanso_nvk_stack: [u8; 64] = [0; 64];
     #[unsafe(no_mangle)]
