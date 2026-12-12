@@ -550,6 +550,18 @@ impl Linker {
         self.modules.push(m);
     }
 
+    /// Removes every module whose `game_base` lies in `[base, base + span)`. Returns how many were removed.
+    ///
+    /// Must be called before `ldrRoUnloadNro` unmaps a dynamic module so later `link_added_module` and
+    /// `resolve_symbol` calls never read `.dynsym`/`.rela` from unmapped or reused memory (Super Smash
+    /// Bros. Ultimate character select, run `2026-12-12-ssbu64`).
+    pub fn remove_module_by_base(&mut self, base: usize, span: usize) -> usize {
+        let end = base.saturating_add(span);
+        let before = self.modules.len();
+        self.modules.retain(|m| !(m.game_base >= base && m.game_base < end));
+        before - self.modules.len()
+    }
+
     /// Every symbol in the Shim Override Table.
     pub fn shim_names(&self) -> impl Iterator<Item = &str> {
         self.shims.keys().map(String::as_str)
@@ -1494,5 +1506,55 @@ mod tests {
         assert_eq!(rd64(&elf_main, 0xA20), 0x5555_6666_7777_8888); // required unresolved untouched
         assert_eq!(rep.unresolved_count, 4);
         assert_eq!(unsafe { optional_import_noop_stub() }, 0);
+    }
+
+    fn make_export_mod0(sym_name: &str, sym_val: u64) -> Vec<u8> {
+        let mut elf = alloc::vec![0u8; 0x800];
+        let mut strs = alloc::vec![0u8];
+        let name_off = strs.len() as u32;
+        strs.extend_from_slice(sym_name.as_bytes());
+        strs.push(0);
+        elf[0x500..0x500 + strs.len()].copy_from_slice(&strs);
+
+        let o = 0x400 + 24;
+        wr32(&mut elf, o, name_off);
+        elf[o + 4] = (STB_GLOBAL << 4) | 2;
+        elf[o + 6..o + 8].copy_from_slice(&1u16.to_le_bytes());
+        elf[o + 8..o + 16].copy_from_slice(&sym_val.to_le_bytes());
+
+        wr32(&mut elf, 4, 0x20);
+        elf[0x20..0x24].copy_from_slice(b"MOD0");
+        wr32(&mut elf, 0x24, 0xE0);
+        let dyn_entries: [(i64, u64); 4] = [(5, 0x500), (6, 0x400), (10, strs.len() as u64), (0, 0)];
+        for (i, (t, v)) in dyn_entries.iter().enumerate() {
+            let d = 0x100 + i * 16;
+            elf[d..d + 8].copy_from_slice(&t.to_le_bytes());
+            elf[d + 8..d + 16].copy_from_slice(&v.to_le_bytes());
+        }
+        elf
+    }
+
+    #[test]
+    fn remove_module_by_base_drops_unloaded_module_before_next_link() {
+        let mut linker = Linker::new();
+        let mod_a = Some(make_export_mod0("sym_alpha", 0x300));
+        let mod_b = make_export_mod0("sym_beta", 0x340);
+        let base_a = mod_a.as_ref().unwrap().as_ptr() as usize;
+        let span_a = mod_a.as_ref().unwrap().len();
+
+        linker.add_module(unsafe { ElfModule::parse("mod_a", base_a, span_a) }.unwrap());
+        linker.add_module(unsafe { ElfModule::parse("mod_b", mod_b.as_ptr() as usize, mod_b.len()) }.unwrap());
+        assert_eq!(linker.find_module_symbol("sym_alpha"), Some(base_a + 0x300));
+
+        assert_eq!(linker.remove_module_by_base(base_a, span_a), 1);
+        drop(mod_a);
+        assert_eq!(linker.modules().len(), 1);
+        assert_eq!(linker.find_module_symbol("sym_alpha"), None);
+        assert!(linker.find_module_symbol("sym_beta").is_some());
+
+        let mod_c = make_export_mod0("sym_gamma", 0x380);
+        linker.add_module(unsafe { ElfModule::parse("mod_c", mod_c.as_ptr() as usize, mod_c.len()) }.unwrap());
+        let rep = unsafe { linker.link_added_module(linker.modules().len() - 1) };
+        assert_eq!(rep.modules_linked, 2);
     }
 }

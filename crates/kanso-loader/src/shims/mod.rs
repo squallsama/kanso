@@ -14,6 +14,7 @@ pub mod shop;
 pub mod swkbd;
 pub mod sys;
 pub mod thread_tags;
+pub mod web;
 
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::alloc::{alloc, dealloc, Layout};
@@ -553,6 +554,7 @@ pub fn register_all(linker: &mut Linker, is_switch2: bool) {
     if !is_switch2 && !is_switch2_mode() {
         swkbd::register_swkbd(linker);
         pl::register_pl(linker);
+        web::register_web(linker);
     }
 
     if !is_switch2 {

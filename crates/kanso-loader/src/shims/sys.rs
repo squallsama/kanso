@@ -49,18 +49,20 @@ const RES_RO_LOAD_FAILED: u32 = 0x000416;
 /// # Safety
 /// Must be called under `KansoTlsGuard` during shutdown when no dynamic RO modules are in use.
 pub unsafe fn sys_shutdown_locked() {
-    {
+    let entries: Vec<RoEntry> = {
         let mut list = RO_LIST.lock();
-        for e in list.drain(..) {
-            if e.loaded_addr != 0 {
-                let _ = ldrRoUnloadNro(e.loaded_addr);
-            }
-            if !e.nro_host.is_null() {
-                free(e.nro_host as *mut c_void);
-            }
-            if !e.bss_host.is_null() {
-                free(e.bss_host as *mut c_void);
-            }
+        list.drain(..).collect()
+    };
+    for e in entries {
+        if e.loaded_addr != 0 {
+            let _ = active_linker_with_mut(|linker| linker.remove_module_by_base(e.loaded_addr as usize, e.total_span));
+            let _ = ldrRoUnloadNro(e.loaded_addr);
+        }
+        if !e.nro_host.is_null() {
+            free(e.nro_host as *mut c_void);
+        }
+        if !e.bss_host.is_null() {
+            free(e.bss_host as *mut c_void);
         }
     }
     if RO_INITED.swap(false, Ordering::AcqRel) {
@@ -733,13 +735,20 @@ unsafe extern "C" fn shim_ro_UnloadModule(mod_ptr: *mut c_void) -> u32 {
     };
     if let Some(e) = removed {
         let guard = kanso_shims_tls_enter();
-        let _ = ldrRoUnloadNro(e.loaded_addr);
+        let removed_mods =
+            active_linker_with_mut(|linker| linker.remove_module_by_base(e.loaded_addr as usize, e.total_span))
+                .unwrap_or(0);
+        let rc = ldrRoUnloadNro(e.loaded_addr);
         if !e.nro_host.is_null() {
             free(e.nro_host as *mut c_void);
         }
         if !e.bss_host.is_null() {
             free(e.bss_host as *mut c_void);
         }
+        log_rust_locked(format_args!(
+            "nn::ro::UnloadModule -> 0x{:x} rc=0x{:x} (removed_from_linker={})",
+            e.loaded_addr, rc, removed_mods
+        ));
         kanso_shims_tls_exit(guard);
     }
     RES_OK

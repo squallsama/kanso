@@ -56,8 +56,9 @@ pub fn shimmed_libraries(linker: &Linker) -> BTreeSet<String> {
 
 /// Libraries whose SDK code reaches the applet proxy that `nn::oe::Initialize` makes (through `nn::am`'s
 /// getters). With that shimmed, the getters give null (Super Smash Bros. Ultimate faulted in `nn::pl::IsVrMode`,
-/// run 2026-12-09-ssbu09), so their imports are suspect too, although they have no shim of their own.
-const APPLET_PROXY_USERS: [&str; 3] = ["am", "applet", "pl"];
+/// run 2026-12-09-ssbu09, and in `nn::web::ShowOfflineHtmlPage`, run 2026-12-12-ssbu61), so their imports are
+/// suspect too, although they have no shim of their own.
+const APPLET_PROXY_USERS: [&str; 4] = ["am", "applet", "pl", "web"];
 
 /// The first name after the library: `_ZN2nn3aoc10InitializeEv` gives `Initialize`.
 fn function_of(sym: &str) -> Option<&str> {
@@ -168,9 +169,27 @@ mod tests {
         let libs = shimmed_libraries(&l);
         assert_eq!(classify(&l, &libs, "_ZN2nn2pl8IsVrModeEv", true), ImportClass::Suspect);
         assert_eq!(classify(&l, &libs, "_ZN2nn6applet19IsAutoSleepDisabledEv", true), ImportClass::Suspect);
+        assert_eq!(
+            classify(
+                &l,
+                &libs,
+                "_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE",
+                true
+            ),
+            ImportClass::Suspect
+        );
         let l = Linker::new();
         let libs = shimmed_libraries(&l);
         assert_eq!(classify(&l, &libs, "_ZN2nn2pl8IsVrModeEv", true), ImportClass::Native);
+        assert_eq!(
+            classify(
+                &l,
+                &libs,
+                "_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE",
+                true
+            ),
+            ImportClass::Native
+        );
     }
 
     #[test]
@@ -185,6 +204,18 @@ mod tests {
         ] {
             assert!(l.resolve_symbol(s).1, "{s}");
         }
+    }
+
+    #[test]
+    fn smash_ultimate_offline_web_call_is_shimmed_in_switch1_mode() {
+        let mut l = Linker::new();
+        crate::shims::register_all(&mut l, false);
+        assert!(
+            l.resolve_symbol(
+                "_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE"
+            )
+            .1
+        );
     }
 
     #[test]

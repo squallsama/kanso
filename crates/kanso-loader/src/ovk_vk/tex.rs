@@ -13,7 +13,9 @@ use kanso_nvn::bands::{
     band_budget, band_len, band_texel_rows, deswizzle_band_tegra, level_bands, linear_band_range, needs_bands,
 };
 use kanso_nvn::format::{nvn_format_info, nvn_swizzle_to_vk};
-use kanso_nvn::layout::{level_swizzled_bytes, linear_level_geom_layer, linear_row_texels, tex_level_geom_layer};
+use kanso_nvn::layout::{
+    level_swizzled_bytes, linear_level_geom_layer, linear_row_texels, tex_calc_layout, tex_level_geom_layer,
+};
 use kanso_nvn::swizzle::deswizzle_level_tegra;
 use kanso_nvn::vspace::with_global_vspace;
 use kanso_vk::pass::{plan_tex_slot_view, texture_storage_ok};
@@ -1457,6 +1459,15 @@ pub(crate) unsafe fn upload_from_pool_locked(sc: &mut OvkSubmitCtx, t: *mut Ounc
     }
 }
 
+unsafe fn pkg_alloc_upload_locked(slot: usize, cmd: &mut VkCommandBuffer, bytes: usize) -> Option<usize> {
+    if let Some(off) = alloc_upload_locked(bytes, 256, null()) {
+        return Some(off);
+    }
+    submit_work_cmd_sync_locked(slot);
+    *cmd = begin_work_cmd_locked(slot);
+    alloc_upload_locked(bytes, 256, null())
+}
+
 pub(crate) unsafe fn upload_packaged_locked(t: *mut OunceTexture) {
     if t.is_null() || (*t).packaged_data.is_null() {
         return;
@@ -1467,43 +1478,156 @@ pub(crate) unsafe fn upload_packaged_locked(t: *mut OunceTexture) {
     if ensure_texture_locked(t) {
         let tex = &mut *t;
         let (img_type, _) = nvn_target_to_vk_image_type(tex.target);
-        let layers = tex_layer_count(tex);
-        let cmd = begin_work_cmd_locked(slot);
+        let (vk_w, vk_h, z_slices, layers, mips) = vk_tex_dims(tex);
         let desc = tex.to_desc();
-        if let Some(geom) = tex_level_geom_layer(&desc, 0, 0) {
-            let pitch = geom.row_bytes.max(1) as usize;
-            let lin_bytes = geom.linear_bytes.max(pitch * (geom.rows.max(1) as usize));
-            if let Some(off) = alloc_upload_locked(lin_bytes, 16, null()) {
-                let up_base = upload_ptr_base();
-                if !up_base.is_null() {
-                    let src = core::slice::from_raw_parts(tex.packaged_data, lin_bytes);
-                    let dst = core::slice::from_raw_parts_mut(up_base.add(off), lin_bytes);
-                    let _ = deswizzle_level_tegra(&geom, src, dst, pitch);
-                    cmd_barrier_image(
-                        cmd,
-                        tex.vk_img,
-                        tex.vk_aspect,
-                        tex.levels.max(1) as u32,
-                        layers,
-                        tex.vk_layout,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    );
+        let total_len = tex_calc_layout(&desc).size;
+        let is_linear = (tex.flags & kanso_vk::nvn_shadow::OVK_TEX_FLAG_LINEAR) != 0;
+        let aspect = if tex.is_depth { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT };
+        let dst_lay = if tex.vk_storage_ok { VK_IMAGE_LAYOUT_GENERAL } else { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+
+        let mut cmd = begin_work_cmd_locked(slot);
+        let mut copied_any = false;
+        if total_len > 0 {
+            let total_src = core::slice::from_raw_parts(tex.packaged_data, total_len);
+            cmd_barrier_image(
+                cmd,
+                tex.vk_img,
+                tex.vk_aspect,
+                mips,
+                layers,
+                tex.vk_layout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            );
+
+            for mip in 0..mips {
+                let mip_w = (vk_w >> mip).max(1);
+                let mip_h = if img_type == VK_IMAGE_TYPE_1D { 1 } else { (vk_h >> mip).max(1) };
+                let mip_d = (z_slices >> mip).max(1);
+                for lay in 0..layers {
+                    let geom = if is_linear {
+                        linear_level_geom_layer(&desc, mip, lay)
+                    } else {
+                        tex_level_geom_layer(&desc, mip, lay)
+                    };
+                    let Some(geom) = geom else {
+                        continue;
+                    };
+                    let pitch =
+                        if is_linear { geom.laid_out_row_bytes.max(1) } else { geom.row_bytes.max(1) } as usize;
+                    let Some(row_texels) = (if is_linear { linear_row_texels(&desc, &geom) } else { Some(0) }) else {
+                        continue;
+                    };
+                    let level_slices = geom.slices.max(1) as usize;
+                    let lin_bytes = geom
+                        .linear_bytes
+                        .max(pitch.saturating_mul(geom.rows.max(1) as usize).saturating_mul(level_slices));
+                    if lin_bytes == 0 {
+                        continue;
+                    }
+                    let Some(src_slice) = total_src.get(geom.base_offset..) else {
+                        continue;
+                    };
+                    let geom_rel = OvkLevelGeom { base_offset: 0, ..geom };
+                    let share = upload_share();
+
+                    if needs_bands(lin_bytes, share) && img_type != VK_IMAGE_TYPE_1D {
+                        let block_h = u32::from(nvn_format_info(desc.format).block_h);
+                        let Some(bands) = level_bands(&geom_rel, pitch, band_budget(share)) else {
+                            continue;
+                        };
+                        let mut done = true;
+                        for band in bands {
+                            let n = band_len(&band, pitch).unwrap_or(0);
+                            let Some(off) = (if n == 0 { None } else { pkg_alloc_upload_locked(slot, &mut cmd, n) })
+                            else {
+                                done = false;
+                                break;
+                            };
+                            let up_base = upload_ptr_base();
+                            if up_base.is_null() {
+                                done = false;
+                                break;
+                            }
+                            let dst_slice = core::slice::from_raw_parts_mut(up_base.add(off), n);
+                            let ok = if is_linear {
+                                match linear_band_range(&geom_rel, &band, pitch).and_then(|r| src_slice.get(r)) {
+                                    Some(rows) => {
+                                        dst_slice.copy_from_slice(rows);
+                                        true
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                deswizzle_band_tegra(&geom_rel, &band, src_slice, dst_slice, pitch)
+                            };
+                            if !ok {
+                                done = false;
+                                break;
+                            }
+                            let (first_row, rows) = band_texel_rows(&band, block_h, mip_h);
+                            let bic = VkBufferImageCopy {
+                                bufferOffset: off as u64,
+                                bufferRowLength: row_texels,
+                                bufferImageHeight: 0,
+                                imageSubresource: VkImageSubresourceLayers {
+                                    aspectMask: aspect,
+                                    mipLevel: mip,
+                                    baseArrayLayer: lay,
+                                    layerCount: 1,
+                                },
+                                imageOffset: VkOffset3D { x: 0, y: first_row as i32, z: band.z as i32 },
+                                imageExtent: VkExtent3D { width: mip_w, height: rows, depth: 1 },
+                            };
+                            set_ovk_abort_ctx("vkCmdCopyBufferToImage(pkg_band)");
+                            vkCmdCopyBufferToImage(
+                                cmd,
+                                upload_buf_handle(),
+                                tex.vk_img,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1,
+                                &bic,
+                            );
+                            clear_ovk_abort_ctx();
+                        }
+                        if done {
+                            copied_any = true;
+                        }
+                        continue;
+                    }
+
+                    let Some(off) = pkg_alloc_upload_locked(slot, &mut cmd, lin_bytes) else {
+                        continue;
+                    };
+                    let up_base = upload_ptr_base();
+                    if up_base.is_null() {
+                        continue;
+                    }
+                    let dst_slice = core::slice::from_raw_parts_mut(up_base.add(off), lin_bytes);
+                    let ok = if is_linear {
+                        let n = src_slice.len().min(lin_bytes);
+                        dst_slice[..n].copy_from_slice(&src_slice[..n]);
+                        if n < lin_bytes {
+                            dst_slice[n..].fill(0);
+                        }
+                        true
+                    } else {
+                        deswizzle_level_tegra(&geom_rel, src_slice, dst_slice, pitch)
+                    };
+                    if !ok {
+                        continue;
+                    }
                     let bic = VkBufferImageCopy {
                         bufferOffset: off as u64,
-                        bufferRowLength: 0,
+                        bufferRowLength: row_texels,
                         bufferImageHeight: 0,
                         imageSubresource: VkImageSubresourceLayers {
-                            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            mipLevel: 0,
-                            baseArrayLayer: 0,
+                            aspectMask: aspect,
+                            mipLevel: mip,
+                            baseArrayLayer: lay,
                             layerCount: 1,
                         },
                         imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
-                        imageExtent: VkExtent3D {
-                            width: tex.width.max(1) as u32,
-                            height: if img_type == VK_IMAGE_TYPE_1D { 1 } else { tex.height.max(1) as u32 },
-                            depth: if img_type == VK_IMAGE_TYPE_3D { tex.depth.max(1) as u32 } else { 1 },
-                        },
+                        imageExtent: VkExtent3D { width: mip_w, height: mip_h, depth: mip_d },
                     };
                     set_ovk_abort_ctx("vkCmdCopyBufferToImage(pkg_all)");
                     vkCmdCopyBufferToImage(
@@ -1515,24 +1639,23 @@ pub(crate) unsafe fn upload_packaged_locked(t: *mut OunceTexture) {
                         &bic,
                     );
                     clear_ovk_abort_ctx();
-                    let dst_lay = if tex.vk_storage_ok {
-                        VK_IMAGE_LAYOUT_GENERAL
-                    } else {
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    };
-                    cmd_barrier_image(
-                        cmd,
-                        tex.vk_img,
-                        tex.vk_aspect,
-                        tex.levels.max(1) as u32,
-                        layers,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        dst_lay,
-                    );
-                    tex.vk_layout = dst_lay;
-                    tex.content_dirty = false;
-                    crate::ovk_vk::cmd_capture::watch_write(t, "the upload of packaged data");
+                    copied_any = true;
                 }
+            }
+
+            cmd_barrier_image(
+                cmd,
+                tex.vk_img,
+                tex.vk_aspect,
+                mips,
+                layers,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                dst_lay,
+            );
+            tex.vk_layout = dst_lay;
+            if copied_any {
+                tex.content_dirty = false;
+                crate::ovk_vk::cmd_capture::watch_write(t, "the upload of packaged data");
             }
         }
         submit_work_cmd_sync_locked(slot);
@@ -2309,5 +2432,55 @@ mod tests {
         assert!(lin.iter().all(|&b| b == 0x5A));
         // Unzeroed geom fails or mis-indexes when sliced at base_offset.
         assert!(!deswizzle_level_tegra(&geom1, &swz, &mut lin, pitch));
+    }
+
+    #[test]
+    fn packaged_layout_all_mips_and_layers_deswizzle_cleanly() {
+        use kanso_nvn::swizzle::swizzle_level_tegra;
+
+        let cases = [
+            // 2D multi-mip BC7 (e.g. SSBU character diffuse)
+            OunceTexture { target: 1, width: 1024, height: 1024, depth: 1, levels: 11, format: 0x4e, ..OunceTexture::default() },
+            // Small BC7 where level_swizzled_bytes > linear_bytes at mip 0 and tails
+            OunceTexture { target: 1, width: 16, height: 16, depth: 1, levels: 5, format: 0x4e, ..OunceTexture::default() },
+            // BC6H cubemap across 6 faces and 7 mips
+            OunceTexture { target: 8, width: 64, height: 64, depth: 1, levels: 7, format: 0x50, ..OunceTexture::default() },
+            // 3D RGBA8 LUT
+            OunceTexture { target: 2, width: 16, height: 16, depth: 16, levels: 1, format: 0x25, ..OunceTexture::default() },
+        ];
+
+        for tex in cases {
+            let desc = tex.to_desc();
+            let total_len = tex_calc_layout(&desc).size;
+            assert!(total_len > 0);
+            let (_, _, _, layers, mips) = vk_tex_dims(&tex);
+            let mut pkg_buf = vec![0u8; total_len];
+
+            for mip in 0..mips {
+                for lay in 0..layers {
+                    let geom = tex_level_geom_layer(&desc, mip, lay).expect("level geom");
+                    let swz_len = level_swizzled_bytes(&geom);
+                    assert!(
+                        geom.base_offset + swz_len <= total_len,
+                        "level out of packaged buffer: target={} mip={mip} lay={lay}",
+                        tex.target
+                    );
+                    let pitch = geom.row_bytes as usize;
+                    let level_slices = geom.slices.max(1) as usize;
+                    let lin_bytes = geom
+                        .linear_bytes
+                        .max(pitch.saturating_mul(geom.rows.max(1) as usize).saturating_mul(level_slices));
+                    let expected: alloc::vec::Vec<u8> = (0..lin_bytes)
+                        .map(|i| ((i as u32).wrapping_add(mip * 37 + lay * 13) & 0xff) as u8)
+                        .collect();
+                    let geom_rel = OvkLevelGeom { base_offset: 0, ..geom };
+                    assert!(swizzle_level_tegra(&geom_rel, &expected, pitch, &mut pkg_buf[geom.base_offset..]));
+
+                    let mut out = vec![0u8; lin_bytes];
+                    assert!(deswizzle_level_tegra(&geom_rel, &pkg_buf[geom.base_offset..], &mut out, pitch));
+                    assert_eq!(out, expected);
+                }
+            }
+        }
     }
 }
