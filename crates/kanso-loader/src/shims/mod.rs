@@ -7,6 +7,7 @@ pub mod diag;
 pub mod err;
 pub mod fs;
 pub mod fs_dir;
+pub mod lang;
 pub mod online;
 pub mod pl;
 pub mod run_logs;
