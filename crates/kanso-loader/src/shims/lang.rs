@@ -5,8 +5,11 @@
 //! system language as it is made a game without it look for files that are not there: Xenoblade Chronicles:
 //! Definitive Edition on a console set to Russian opened `bdat/ru/...` and `bdat/sortkey_ru.bin`, which it does
 //! not ship, and stopped with a data abort (2168-0002) while loading.
+//!
+//! The menu can set a language for a title (`language=` in its `runtime.ini`). That language then takes the place
+//! of the system language and goes through the same choice: a game without it is told a close one.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `SupportedLanguageFlag` in `control.nacp`.
 const NACP_SUPPORTED_LANGUAGES: usize = 0x302C;
@@ -14,11 +17,11 @@ const NACP_SUPPORTED_LANGUAGES: usize = 0x302C;
 /// The game's supported languages (bit = index in [`CODES`]); 0 when not known.
 static SUPPORTED: AtomicU32 = AtomicU32::new(0);
 
+/// The language the menu set for this title (a code of [`CODES`]); 0 when the console's is used.
+static TITLE_LANGUAGE: AtomicU64 = AtomicU64::new(0);
+
 /// The language codes in the order of the NACP's bits.
-const NAMES: [&[u8]; 16] = [
-    b"en-US", b"en-GB", b"ja", b"fr", b"de", b"es-419", b"es", b"it", b"nl", b"fr-CA", b"pt", b"ru", b"ko", b"zh-Hant",
-    b"zh-Hans", b"pt-BR",
-];
+const NAMES: [&str; 16] = kanso_vk::config::LANGUAGE_CODES;
 
 const fn code(name: &[u8]) -> u64 {
     let mut b = [0u8; 8];
@@ -34,7 +37,7 @@ const CODES: [u64; 16] = {
     let mut out = [0u64; 16];
     let mut i = 0;
     while i < 16 {
-        out[i] = code(NAMES[i]);
+        out[i] = code(NAMES[i].as_bytes());
         i += 1;
     }
     out
@@ -69,6 +72,21 @@ pub fn desired_language(system: u64, flags: u32) -> u64 {
     (0..16).find(|&i| has(i)).map_or(system, |i| CODES[i])
 }
 
+/// The language to start the choice from: the one set for the title (an index in [`CODES`]), else the system's.
+pub fn start_language(system: u64, title: Option<u8>) -> u64 {
+    title.and_then(|i| CODES.get(usize::from(i)).copied()).unwrap_or(system)
+}
+
+/// Keeps the language the menu set for this title (`None`: the console's).
+pub fn set_title_language(title: Option<u8>) {
+    TITLE_LANGUAGE.store(start_language(0, title), Ordering::Release);
+}
+
+/// The language the menu set for this title, if it set one.
+pub fn title_language() -> Option<u64> {
+    Some(TITLE_LANGUAGE.load(Ordering::Acquire)).filter(|&c| c != 0)
+}
+
 /// The game's supported languages, as kept (0: not known).
 pub fn supported() -> u32 {
     SUPPORTED.load(Ordering::Acquire)
@@ -81,7 +99,7 @@ pub fn desired_for_game(system: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{code, desired_language, CODES};
+    use super::{code, desired_language, start_language, CODES};
 
     /// Xenoblade Chronicles: Definitive Edition (Switch 2 Edition): no Russian.
     const XENOBLADE: u32 = 0x72ff;
@@ -102,5 +120,31 @@ mod tests {
         assert_eq!(desired_language(code(b"fr"), XENOBLADE), code(b"fr"));
         assert_eq!(desired_language(code(b"ru"), 0), code(b"ru"));
         assert_eq!(CODES[0], 0x0000_0053_552D_6E65);
+    }
+
+    #[test]
+    fn a_language_set_for_the_title_takes_the_place_of_the_system_language() {
+        // Not set: the system language.
+        assert_eq!(start_language(code(b"ru"), None), code(b"ru"));
+        assert_eq!(desired_language(start_language(code(b"ru"), None), XENOBLADE | 1 << 11), code(b"ru"));
+        // Set to German (index 4) on a console set to Russian: the game has German.
+        assert_eq!(start_language(code(b"ru"), Some(4)), code(b"de"));
+        assert_eq!(desired_language(start_language(code(b"ru"), Some(4)), XENOBLADE), code(b"de"));
+        // Set to Japanese (index 2) for a game that has every language.
+        assert_eq!(desired_language(start_language(code(b"en-US"), Some(2)), 0xFFFF), code(b"ja"));
+        // An index that is not a language keeps the system language.
+        assert_eq!(start_language(code(b"fr"), Some(16)), code(b"fr"));
+    }
+
+    #[test]
+    fn a_language_set_for_the_title_that_the_game_lacks_falls_back_like_the_system_language() {
+        // Russian (11) for Xenoblade, which has no Russian: English.
+        assert_eq!(desired_language(start_language(code(b"de"), Some(11)), XENOBLADE), code(b"en-US"));
+        // Canadian French (9) for a game with French only: French.
+        assert_eq!(desired_language(start_language(code(b"en-US"), Some(9)), 1 | 1 << 3), code(b"fr"));
+        // Brazilian Portuguese (15) for a game with Portuguese: Portuguese.
+        assert_eq!(desired_language(start_language(code(b"en-US"), Some(15)), 1 | 1 << 10), code(b"pt"));
+        // No list of languages: the set one as it is.
+        assert_eq!(desired_language(start_language(code(b"en-US"), Some(11)), 0), code(b"ru"));
     }
 }
