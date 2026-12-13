@@ -43,20 +43,22 @@ use crate::vk_ffi::{
     VkSubpassDescription, VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
     VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-    VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-    VK_ATTACHMENT_STORE_OP_STORE, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_SCISSOR,
-    VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-    VK_DYNAMIC_STATE_VIEWPORT, VK_FALSE, VK_FILTER_LINEAR, VK_FILTER_NEAREST, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
+    VK_ACCESS_SHADER_READ_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_LOAD,
+    VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_VIEWPORT, VK_FALSE, VK_FILTER_LINEAR, VK_FILTER_NEAREST,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS,
     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_POLYGON_MODE_FILL, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
-    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
-    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
-    VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
-    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_VERTEX_BIT,
-    VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_POLYGON_MODE_FILL,
+    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+    VK_SHADER_STAGE_VERTEX_BIT, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
     VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -148,6 +150,7 @@ pub(crate) fn comp_pipe_err_count() -> u32 {
 
 fn rp_key_eq(a: &OvkRpKey, b: &OvkRpKey) -> bool {
     a.num_colors == b.num_colors
+        && a.color_sampled_mask == b.color_sampled_mask
         && a.has_depth == b.has_depth
         && a.has_stencil == b.has_stencil
         && a.depth_fmt == b.depth_fmt
@@ -180,16 +183,21 @@ pub(crate) unsafe fn get_or_create_render_pass_locked(key: &OvkRpKey) -> VkRende
 
     for c in 0..n_cols {
         let idx = att_cnt as usize;
+        let clay = if (key.color_sampled_mask & (1u8 << c)) != 0 {
+            VK_IMAGE_LAYOUT_GENERAL
+        } else {
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        };
         atts[idx].format = key.color_fmts[c];
         atts[idx].samples = VK_SAMPLE_COUNT_1_BIT;
         atts[idx].loadOp = if key.color_load[c] != 0 { key.color_load[c] } else { VK_ATTACHMENT_LOAD_OP_LOAD };
         atts[idx].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         atts[idx].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         atts[idx].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        atts[idx].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        atts[idx].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        atts[idx].initialLayout = clay;
+        atts[idx].finalLayout = clay;
         col_refs[c].attachment = att_cnt;
-        col_refs[c].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        col_refs[c].layout = clay;
         att_cnt += 1;
     }
 
@@ -240,7 +248,9 @@ pub(crate) unsafe fn get_or_create_render_pass_locked(key: &OvkRpKey) -> VkRende
         preserveAttachmentCount: 0,
         pPreserveAttachments: null(),
     };
-    let dep = VkSubpassDependency {
+    let has_general_sampling =
+        key.color_sampled_mask != 0 || (has_depth && key.depth_layout == VK_IMAGE_LAYOUT_GENERAL);
+    let mut dep = VkSubpassDependency {
         srcSubpass: VK_SUBPASS_EXTERNAL,
         dstSubpass: 0,
         srcStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -252,6 +262,11 @@ pub(crate) unsafe fn get_or_create_render_pass_locked(key: &OvkRpKey) -> VkRende
             | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
         dependencyFlags: 0,
     };
+    if has_general_sampling {
+        dep.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep.dstStageMask |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+    }
     let rpci = VkRenderPassCreateInfo {
         sType: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         pNext: null(),
@@ -1282,5 +1297,26 @@ mod tests {
         miss.rp = 99999 as VkRenderPass;
         assert_eq!(lookup_gfx_pipe(&pipelines, &buckets, &miss, hash_pipe_key(&miss)), None);
         assert_eq!(lookup_gfx_pipe(&pipelines, &buckets, &miss, 0xCAFE_BABE_1234_5678), None);
+    }
+
+    #[test]
+    fn rp_key_eq_distinguishes_color_sampled_mask() {
+        let a = OvkRpKey {
+            color_fmts: [44, 0, 0, 0, 0, 0, 0, 0],
+            color_load: [VK_ATTACHMENT_LOAD_OP_LOAD; OVK_MAX_COLOR_TARGETS],
+            color_layers: [1; OVK_MAX_COLOR_TARGETS],
+            color_sampled_mask: 0,
+            num_colors: 1,
+            depth_fmt: 0,
+            has_depth: false,
+            has_stencil: false,
+            depth_load: VK_ATTACHMENT_LOAD_OP_LOAD,
+            stencil_load: VK_ATTACHMENT_LOAD_OP_LOAD,
+            depth_layout: 0,
+        };
+        let mut b = a.clone();
+        assert!(rp_key_eq(&a, &b));
+        b.color_sampled_mask = 1;
+        assert!(!rp_key_eq(&a, &b));
     }
 }

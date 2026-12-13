@@ -31,9 +31,9 @@ use kanso_vk::spv::{
 use crate::ovk_nvn::{ovk_cpu_ptr_range, ovk_find_program, ovk_find_texture, NVN_TABLES, OVK_VK};
 use crate::ovk_types::{CachedShader, OunceProgram, OunceTexture, OvkFbKey, OvkRpKey, OvkSubmitCtx};
 use crate::ovk_vk::core::{
-    alloc_const_buf_locked, alloc_upload_sc_locked, current_upload_remaining, ensure_pool_vk_buffer,
-    find_pool_range_for_gpu, flush_work_cmd_locked, invalidate_static_buf_range, try_bind_persistent_buf_locked,
-    upload_buf_handle, upload_ptr_base, upload_slice_cached_locked,
+    alloc_const_buf_locked, alloc_upload_sc_locked, cmd_barrier_image_general_sync, current_upload_remaining,
+    ensure_pool_vk_buffer, find_pool_range_for_gpu, flush_work_cmd_locked, invalidate_static_buf_range,
+    try_bind_persistent_buf_locked, upload_buf_handle, upload_ptr_base, upload_slice_cached_locked,
 };
 use crate::ovk_vk::pipe::{
     get_or_create_compute_pipe_locked, get_or_create_fb_locked, get_or_create_gfx_pipe_locked,
@@ -44,7 +44,7 @@ use crate::ovk_vk::tex::{
     cmd_transition_tex, ensure_texel_buffer_view_locked, ensure_texture_locked,
     get_or_create_3d_layered_rt_view_locked, get_or_create_3d_slice_view_locked, get_or_create_layered_rt_view_locked,
     get_or_create_rt_view_locked, get_slot_view_locked, sync_buffer_tex_aliases_locked, tex_layer_count,
-    upload_from_pool_locked,
+    upload_from_pool_locked, vk_tex_dims,
 };
 use crate::shims::core::log_rust_locked;
 use crate::shims::diag::{clear_ovk_abort_ctx, set_ovk_abort_ctx, set_ovk_abort_ctx_fmt};
@@ -272,6 +272,7 @@ pub(crate) unsafe fn end_rp_locked(sc: &mut OvkSubmitCtx) {
         sc.cur_pipe_layout = VK_NULL_HANDLE;
         sc.cur_num_colors = 0;
         sc.cur_rt_colors = [null_mut(); OVK_MAX_COLOR_TARGETS];
+        sc.cur_color_sampled_mask = 0;
         sc.cur_rt_depth = null_mut();
         sc.cur_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         sc.cur_has_depth = false;
@@ -343,9 +344,11 @@ unsafe fn sync_pool_textures_and_detect_depth_sample_locked(
     sc: &mut OvkSubmitCtx,
     st: &OvkReplayState,
     shaders: &[Option<*const CachedShader>],
+    color_targets: &[*mut OunceTexture],
     depth_target: *const OunceTexture,
-) -> bool {
+) -> (bool, u8) {
     let mut depth_sampled = false;
+    let mut color_sampled_mask = 0u8;
     for cs_opt in shaders.iter().flatten() {
         let cs = &**cs_opt;
         let Some(ns) = map_nvn_stage_slot(cs.stage as i32) else {
@@ -366,6 +369,22 @@ unsafe fn sync_pool_textures_and_detect_depth_sample_locked(
                 }
                 continue;
             }
+            let mut matched_color = false;
+            for (c, &ct) in color_targets.iter().enumerate() {
+                if !ct.is_null() && core::ptr::eq(stex, ct) {
+                    if matches!(b.kind, 2 | 4) {
+                        color_sampled_mask |= 1u8 << c;
+                    }
+                    matched_color = true;
+                }
+            }
+            if matched_color {
+                if (*stex).content_dirty {
+                    end_rp_locked(sc);
+                    upload_from_pool_locked(sc, stex);
+                }
+                continue;
+            }
             if is_active_color_rt_locked(sc, stex) {
                 continue;
             }
@@ -381,7 +400,7 @@ unsafe fn sync_pool_textures_and_detect_depth_sample_locked(
             }
         }
     }
-    depth_sampled
+    (depth_sampled, color_sampled_mask)
 }
 
 /// Writes a log line for the first passes that have more than one layer. The shim lock is held.
@@ -446,8 +465,13 @@ unsafe fn note_one_layer_pass_locked(
     ));
 }
 
-pub(crate) unsafe fn ensure_rp_active_locked(sc: &mut OvkSubmitCtx, st: &OvkReplayState, depth_sampled: bool) -> bool {
-    ensure_pass_locked(sc, st, depth_sampled, &mut None)
+pub(crate) unsafe fn ensure_rp_active_locked(
+    sc: &mut OvkSubmitCtx,
+    st: &OvkReplayState,
+    depth_sampled: bool,
+    color_sampled_mask: u8,
+) -> bool {
+    ensure_pass_locked(sc, st, depth_sampled, color_sampled_mask, &mut None)
 }
 
 /// The load operation covers the entire render area, unlike a scissored clear. Only
@@ -463,10 +487,17 @@ pub(crate) unsafe fn ensure_pass_locked(
     sc: &mut OvkSubmitCtx,
     st: &OvkReplayState,
     depth_sampled: bool,
+    color_sampled_mask: u8,
     pending_depth: &mut Option<f32>,
 ) -> bool {
     if sc.rp_active {
-        if depth_sampled && sc.cur_depth_layout != VK_IMAGE_LAYOUT_GENERAL {
+        let need_color_general = (0..sc.cur_num_colors).any(|i| {
+            !sc.cur_rt_colors[i].is_null()
+                && (sc.cur_color_sampled_mask & (1u8 << i)) == 0
+                && (0..st.num_colors.min(OVK_MAX_COLOR_TARGETS))
+                    .any(|c| (color_sampled_mask & (1u8 << c)) != 0 && (*sc.cur_rt_colors[i]).key_obj == st.colors[c])
+        });
+        if (depth_sampled && sc.cur_depth_layout != VK_IMAGE_LAYOUT_GENERAL) || need_color_general {
             end_rp_locked(sc);
         } else {
             return true;
@@ -483,6 +514,7 @@ pub(crate) unsafe fn ensure_pass_locked(
     let mut cols: [*mut OunceTexture; OVK_MAX_COLOR_TARGETS] = [null_mut(); OVK_MAX_COLOR_TARGETS];
     let mut col_fmts = [0u32; OVK_MAX_COLOR_TARGETS];
     let mut col_views = [VK_NULL_HANDLE; OVK_MAX_COLOR_TARGETS];
+    let mut mapped_color_sampled_mask = 0u8;
     let mut min_w = u32::MAX;
     let mut min_h = u32::MAX;
     // The mip level and the number of layers that each target binds (see `kanso_vk::target_layers`).
@@ -501,6 +533,9 @@ pub(crate) unsafe fn ensure_pass_locked(
         }
         cols[n_cols] = ct;
         col_fmts[n_cols] = ctex.vk_format;
+        if (color_sampled_mask & (1u8 << c)) != 0 {
+            mapped_color_sampled_mask |= 1u8 << n_cols;
+        }
 
         let mip = st.color_mips[c] as u32;
         let layer = single_layer(st.color_layers[c]);
@@ -599,8 +634,20 @@ pub(crate) unsafe fn ensure_pass_locked(
         }
     }
 
-    for &col in cols.iter().take(n_cols) {
-        cmd_transition_tex(sc.cmd, col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    for (i, &col) in cols.iter().take(n_cols).enumerate() {
+        if (mapped_color_sampled_mask & (1u8 << i)) != 0 {
+            if (*col).content_dirty {
+                upload_from_pool_locked(sc, col);
+            }
+            if (*col).vk_layout == VK_IMAGE_LAYOUT_GENERAL {
+                let (_, _, _, layers, mips) = vk_tex_dims(&*col);
+                cmd_barrier_image_general_sync(sc.cmd, (*col).vk_img, (*col).vk_aspect, mips, layers);
+            } else {
+                cmd_transition_tex(sc.cmd, col, VK_IMAGE_LAYOUT_GENERAL);
+            }
+        } else {
+            cmd_transition_tex(sc.cmd, col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
         (*col).content_dirty = false;
         crate::ovk_vk::cmd_capture::watch_write(col, "a pass, as a colour target,");
     }
@@ -622,6 +669,7 @@ pub(crate) unsafe fn ensure_pass_locked(
         color_fmts: col_fmts,
         color_load: [VK_ATTACHMENT_LOAD_OP_LOAD; OVK_MAX_COLOR_TARGETS],
         color_layers: [1; OVK_MAX_COLOR_TARGETS],
+        color_sampled_mask: mapped_color_sampled_mask,
         num_colors: n_cols as u32,
         depth_fmt,
         has_depth,
@@ -678,6 +726,7 @@ pub(crate) unsafe fn ensure_pass_locked(
     sc.cur_rt_layers = rt_layers;
     sc.cur_num_colors = n_cols;
     sc.cur_rt_colors = cols;
+    sc.cur_color_sampled_mask = mapped_color_sampled_mask;
     sc.cur_rt_depth = dt;
     sc.cur_depth_layout = dlay;
     sc.cur_has_depth = has_depth;
@@ -1252,7 +1301,7 @@ unsafe fn bind_shader_descriptor_set_locked(
                         why = "the handle of the slot gives no texture";
                     }
                     if !stex.is_null() {
-                        why = if is_active_color_rt_locked(sc, stex) {
+                        why = if is_active_color_rt_locked(sc, stex) && (*stex).vk_layout != VK_IMAGE_LAYOUT_GENERAL {
                             "the texture is a colour target of this pass"
                         } else if !matches!(
                             (*stex).vk_layout,
@@ -1264,7 +1313,7 @@ unsafe fn bind_shader_descriptor_set_locked(
                         };
                     }
                     if !stex.is_null()
-                        && !is_active_color_rt_locked(sc, stex)
+                        && (!is_active_color_rt_locked(sc, stex) || (*stex).vk_layout == VK_IMAGE_LAYOUT_GENERAL)
                         && matches!(
                             (*stex).vk_layout,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL | VK_IMAGE_LAYOUT_GENERAL
@@ -1652,6 +1701,30 @@ unsafe fn bind_and_draw_one_locked(
                 vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
                 continue;
             }
+            if st.vb_size[s] != 0 {
+                if let Some(off) =
+                    crate::ovk_vk::core::try_get_cached_slice(st.vb_addr[s], st.vb_size[s] as usize, 1, 1)
+                {
+                    if crate::ovk_vk::cmd_capture::watch_active() {
+                        let mut avail = 0usize;
+                        let guest = ovk_cpu_ptr_range(st.vb_addr[s], &mut avail);
+                        let len = (st.vb_size[s] as usize).min(avail);
+                        crate::ovk_vk::cmd_capture::watch_input(
+                            sc,
+                            "vertex",
+                            0,
+                            s as u8,
+                            st.vb_addr[s],
+                            len,
+                            guest,
+                            upload_ptr_base().add(off),
+                        );
+                    }
+                    let uoff = off as u64;
+                    vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &up_buf, &uoff);
+                    continue;
+                }
+            }
             if let Some((buf, off, _)) = try_bind_persistent_buf_locked(sc, st.vb_addr[s], st.vb_size[s] as usize, 1) {
                 vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
                 continue;
@@ -1667,8 +1740,8 @@ unsafe fn bind_and_draw_one_locked(
                 Some(sc),
                 st.vb_addr[s],
                 st.vb_size[s] as usize,
-                256,
-                256,
+                1,
+                1,
                 crate::ovk_vk::upload_stats::Source::Vertex,
             );
             if !sc.rp_active {
@@ -1761,66 +1834,90 @@ unsafe fn bind_and_draw_one_locked(
         };
         let idx_bytes = (count as usize) * elem_sz;
         let idx_type = if elem_sz == 4 { VK_INDEX_TYPE_UINT32 } else { VK_INDEX_TYPE_UINT16 };
-        let persistent = if elem_sz >= 2 {
-            try_bind_persistent_buf_locked(sc, index_addr, idx_bytes, elem_sz).filter(|&(_, _, len)| len >= idx_bytes)
+        let cached_idx_off = if elem_sz >= 2 && idx_bytes > 0 {
+            crate::ovk_vk::core::try_get_cached_slice(index_addr, idx_bytes, elem_sz, 1)
         } else {
             None
         };
-        if let Some((buf, off, _)) = persistent {
-            vkCmdBindIndexBuffer(sc.cmd, buf, off, idx_type);
-        } else {
-            let mut avail = 0usize;
-            let src = ovk_cpu_ptr_range(index_addr, &mut avail);
-            if src.is_null() || avail < idx_bytes {
-                return false;
-            }
-            if elem_sz == 1 {
-                let Some(out_off) = crate::ovk_vk::upload_stats::with_source(
-                    crate::ovk_vk::upload_stats::Source::ByteIndex,
+        if let Some(out_off) = cached_idx_off {
+            if crate::ovk_vk::cmd_capture::watch_active() {
+                let mut avail = 0usize;
+                let src = ovk_cpu_ptr_range(index_addr, &mut avail);
+                crate::ovk_vk::cmd_capture::watch_input(
+                    sc,
+                    "index",
                     0,
                     0,
-                    || alloc_upload_sc_locked(Some(sc), (count as usize) * 2, 256, null()),
-                ) else {
-                    return false;
-                };
-                if !sc.rp_active {
-                    return false;
-                }
-                let up_base = upload_ptr_base();
-                if !up_base.is_null() {
-                    let dst = up_base.add(out_off) as *mut u16;
-                    for k in 0..(count as usize) {
-                        *dst.add(k) = *src.add(k) as u16;
-                    }
-                }
-                vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, VK_INDEX_TYPE_UINT16);
-            } else {
-                let Some(out_off) = upload_slice_cached_locked(
-                    Some(sc),
                     index_addr,
-                    idx_bytes,
-                    256,
-                    256,
-                    crate::ovk_vk::upload_stats::Source::Index,
-                ) else {
-                    return false;
-                };
-                if !sc.rp_active {
+                    idx_bytes.min(avail),
+                    src,
+                    upload_ptr_base().add(out_off),
+                );
+            }
+            vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, idx_type);
+        } else {
+            let persistent = if elem_sz >= 2 {
+                try_bind_persistent_buf_locked(sc, index_addr, idx_bytes, elem_sz)
+                    .filter(|&(_, _, len)| len >= idx_bytes)
+            } else {
+                None
+            };
+            if let Some((buf, off, _)) = persistent {
+                vkCmdBindIndexBuffer(sc.cmd, buf, off, idx_type);
+            } else {
+                let mut avail = 0usize;
+                let src = ovk_cpu_ptr_range(index_addr, &mut avail);
+                if src.is_null() || avail < idx_bytes {
                     return false;
                 }
-                if crate::ovk_vk::cmd_capture::watch_active() {
-                    crate::ovk_vk::cmd_capture::watch_input(
-                        sc,
-                        "index",
+                if elem_sz == 1 {
+                    let Some(out_off) = crate::ovk_vk::upload_stats::with_source(
+                        crate::ovk_vk::upload_stats::Source::ByteIndex,
                         0,
                         0,
+                        || alloc_upload_sc_locked(Some(sc), (count as usize) * 2, 256, null()),
+                    ) else {
+                        return false;
+                    };
+                    if !sc.rp_active {
+                        return false;
+                    }
+                    let up_base = upload_ptr_base();
+                    if !up_base.is_null() {
+                        let dst = up_base.add(out_off) as *mut u16;
+                        for k in 0..(count as usize) {
+                            *dst.add(k) = *src.add(k) as u16;
+                        }
+                    }
+                    vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, VK_INDEX_TYPE_UINT16);
+                } else {
+                    let Some(out_off) = upload_slice_cached_locked(
+                        Some(sc),
                         index_addr,
                         idx_bytes,
-                        src,
-                        upload_ptr_base().add(out_off),
-                    );
+                        1,
+                        elem_sz,
+                        crate::ovk_vk::upload_stats::Source::Index,
+                    ) else {
+                        return false;
+                    };
+                    if !sc.rp_active {
+                        return false;
+                    }
+                    if crate::ovk_vk::cmd_capture::watch_active() {
+                        crate::ovk_vk::cmd_capture::watch_input(
+                            sc,
+                            "index",
+                            0,
+                            0,
+                            index_addr,
+                            idx_bytes,
+                            src,
+                            upload_ptr_base().add(out_off),
+                        );
+                    }
+                    vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, idx_type);
                 }
-                vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, idx_type);
             }
         }
         vkCmdDrawIndexed(sc.cmd, count as u32, inst_cnt, 0, base_vertex, first_inst);
@@ -1894,8 +1991,16 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
     } else {
         ovk_find_texture(st.depth as usize as *const c_void)
     };
+    let mut upcoming_colors = [null_mut(); OVK_MAX_COLOR_TARGETS];
+    let n_upcoming = st.num_colors.min(OVK_MAX_COLOR_TARGETS);
+    for (c, &col_handle) in st.colors.iter().take(n_upcoming).enumerate() {
+        if col_handle != 0 {
+            upcoming_colors[c] = ovk_find_texture(col_handle as usize as *const c_void);
+        }
+    }
     let shaders_arr = [Some(vs), (!fs.is_null()).then_some(fs), gs_info.map(|g| g.2)];
-    let depth_sampled = sync_pool_textures_and_detect_depth_sample_locked(sc, st, &shaders_arr, dt_ptr);
+    let (depth_sampled, color_sampled_mask) =
+        sync_pool_textures_and_detect_depth_sample_locked(sc, st, &shaders_arr, &upcoming_colors[..n_upcoming], dt_ptr);
 
     let ct0 = if st.num_colors > 0 && st.depth == 0 {
         ovk_find_texture(st.colors[0] as usize as *const c_void)
@@ -1924,6 +2029,7 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
                     color_fmts: [0; OVK_MAX_COLOR_TARGETS],
                     color_load: [VK_ATTACHMENT_LOAD_OP_LOAD; OVK_MAX_COLOR_TARGETS],
                     color_layers: [1; OVK_MAX_COLOR_TARGETS],
+                    color_sampled_mask: 0,
                     num_colors: 1,
                     depth_fmt: 0,
                     has_depth: false,
@@ -2030,7 +2136,7 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
     }
 
     record_with_flush_retry(sc, |sc| {
-        if !ensure_rp_active_locked(sc, st, depth_sampled) {
+        if !ensure_rp_active_locked(sc, st, depth_sampled, color_sampled_mask) {
             note_rp_drop();
             return false;
         }

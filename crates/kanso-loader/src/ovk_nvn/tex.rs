@@ -673,6 +673,65 @@ unsafe fn store_texels_in_pool(
     let _ = swizzle_region_tegra(&level, region, src, pitch, slice_pitch, dst);
 }
 
+fn layered_texel_op_span(
+    desc: &kanso_abi::OvkTexDesc,
+    view: *const NvnTexViewShadow,
+    reg: *const NvnCopyRegion,
+) -> (u32, u32, Option<NvnCopyRegion>) {
+    let view_layer = if !view.is_null() && unsafe { ((*view).flags & OVK_VIEW_HAS_LAYERS) != 0 } {
+        unsafe { (*view).min_layer as u32 }
+    } else {
+        0
+    };
+    let view_num_layers =
+        if !view.is_null() && unsafe { ((*view).flags & OVK_VIEW_HAS_LAYERS) != 0 && (*view).num_layers > 0 } {
+            unsafe { (*view).num_layers as u32 }
+        } else {
+            0
+        };
+    let is_layered = matches!(desc.target, 3 | 4 | 6 | 8 | 9);
+    if !is_layered {
+        let layer_reg = if reg.is_null() { None } else { Some(unsafe { *reg }) };
+        return (view_layer, 1, layer_reg);
+    }
+    let total_layers = match desc.target {
+        3 => desc.height.max(1) as u32,
+        4 | 6 => desc.depth.max(1) as u32,
+        8 => 6,
+        9 => (desc.depth.max(1) as u32).max(6),
+        _ => 1,
+    };
+    if reg.is_null() {
+        let avail = total_layers.saturating_sub(view_layer).max(1);
+        let count = if view_num_layers > 0 { view_num_layers.min(avail).max(1) } else { avail };
+        return (view_layer, count, None);
+    }
+    let r = unsafe { *reg };
+    let reg_off = if desc.target == 3 && r.zoffset <= 0 { r.yoffset.max(0) as u32 } else { r.zoffset.max(0) as u32 };
+    let reg_cnt = if desc.target == 3 { r.height } else { r.depth };
+    let first_layer = view_layer.saturating_add(reg_off);
+    if first_layer >= total_layers {
+        return (first_layer, 0, Some(r));
+    }
+    let avail = total_layers - first_layer;
+    let count = if reg_cnt > 0 {
+        (reg_cnt as u32).min(avail).max(1)
+    } else if view_num_layers > 0 {
+        view_num_layers.min(avail).max(1)
+    } else {
+        1
+    };
+    let per_layer = NvnCopyRegion {
+        xoffset: r.xoffset,
+        yoffset: if desc.target == 3 { 0 } else { r.yoffset },
+        zoffset: 0,
+        width: r.width,
+        height: if desc.target == 3 { 1 } else { r.height },
+        depth: 1,
+    };
+    (first_layer, count, Some(per_layer))
+}
+
 unsafe extern "C" fn ovk_nvnTexWriteTexelsStrided(
     tex_obj: *mut c_void,
     view: *const NvnTexViewShadow,
@@ -686,79 +745,89 @@ unsafe extern "C" fn ovk_nvnTexWriteTexelsStrided(
         return;
     }
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as u32 } else { 0 };
-    let layer =
-        if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LAYERS) != 0 { (*view).min_layer as u32 } else { 0 };
     let desc = (*t).to_desc();
-    let Some(geom) = tex_level_geom_layer(&desc, mip, layer) else {
-        return;
-    };
-    // `data` has the texels of the region only (the whole level when there is no region): rows of
-    // `row_stride` bytes and slices of `img_stride` bytes, or tightly packed when a stride is 0.
     let fi = nvn_format_info(desc.format);
-    let region = if reg.is_null() {
-        Some(LevelRegion::whole(&geom))
-    } else {
-        let r = &*reg;
-        LevelRegion::from_texels(&geom, &fi, [r.xoffset, r.yoffset, r.zoffset], [r.width, r.height, r.depth])
-    };
-    if reg.is_null() {
-        crate::trace!(
-            Channel::Texture,
-            "write key=0x{:x} whole level mip={} layer={} stride={}",
-            tex_obj as usize,
-            mip,
-            layer,
-            row_stride
-        );
-    } else {
-        crate::trace!(
-            Channel::Texture,
-            "write key=0x{:x} reg=({},{},{} {}x{}x{}) mip={} layer={} stride={}",
-            tex_obj as usize,
-            (*reg).xoffset,
-            (*reg).yoffset,
-            (*reg).zoffset,
-            (*reg).width,
-            (*reg).height,
-            (*reg).depth,
-            mip,
-            layer,
-            row_stride
-        );
+    let (first_layer, layer_count, per_layer_reg) = layered_texel_op_span(&desc, view, reg);
+    if layer_count == 0 {
+        return;
     }
 
-    let Some(region) = region else {
-        return;
-    };
-    store_texels_in_pool(t, &geom, &region, data as *const u8, row_stride, img_stride);
+    for l in 0..layer_count {
+        let layer = first_layer + l;
+        let Some(geom) = tex_level_geom_layer(&desc, mip, layer) else {
+            return;
+        };
+        // `data` has the texels of the region only (the whole level when there is no region): rows of
+        // `row_stride` bytes and slices of `img_stride` bytes, or tightly packed when a stride is 0.
+        let region = match per_layer_reg {
+            None => Some(LevelRegion::whole(&geom)),
+            Some(r) => {
+                LevelRegion::from_texels(&geom, &fi, [r.xoffset, r.yoffset, r.zoffset], [r.width, r.height, r.depth])
+            }
+        };
+        if l == 0 {
+            if reg.is_null() {
+                crate::trace!(
+                    Channel::Texture,
+                    "write key=0x{:x} whole level mip={} layer={}..{} stride={}",
+                    tex_obj as usize,
+                    mip,
+                    first_layer,
+                    first_layer + layer_count,
+                    row_stride
+                );
+            } else {
+                crate::trace!(
+                    Channel::Texture,
+                    "write key=0x{:x} reg=({},{},{} {}x{}x{}) mip={} layer={}..{} stride={}",
+                    tex_obj as usize,
+                    (*reg).xoffset,
+                    (*reg).yoffset,
+                    (*reg).zoffset,
+                    (*reg).width,
+                    (*reg).height,
+                    (*reg).depth,
+                    mip,
+                    first_layer,
+                    first_layer + layer_count,
+                    row_stride
+                );
+            }
+        }
 
-    let r = if reg.is_null() {
-        NvnCopyRegion {
+        let Some(region) = region else {
+            return;
+        };
+        let pitch = if row_stride > 0 { row_stride as usize } else { region.bytes as usize };
+        let slice_stride =
+            if img_stride > 0 { img_stride as usize } else { pitch.saturating_mul(region.rows as usize) };
+        let layer_ptr = (data as *const u8).add((l as usize).saturating_mul(slice_stride));
+        store_texels_in_pool(t, &geom, &region, layer_ptr, row_stride, img_stride);
+
+        let r = per_layer_reg.unwrap_or(NvnCopyRegion {
             xoffset: 0,
             yoffset: 0,
             zoffset: 0,
             width: geom.width as i32,
             height: geom.height as i32,
             depth: geom.depth as i32,
-        }
-    } else {
-        *reg
-    };
-    crate::ovk_vk::tex::upload_immediate_locked(
-        t,
-        mip as i32,
-        layer as i32,
-        r.xoffset,
-        r.yoffset,
-        r.zoffset,
-        r.width,
-        r.height,
-        r.depth,
-        &region,
-        data as *const u8,
-        row_stride,
-        img_stride,
-    );
+        });
+        crate::ovk_vk::tex::upload_immediate_locked(
+            t,
+            mip as i32,
+            layer as i32,
+            r.xoffset,
+            r.yoffset,
+            r.zoffset,
+            r.width,
+            r.height,
+            r.depth,
+            &region,
+            layer_ptr,
+            row_stride,
+            img_stride,
+        );
+    }
 }
 
 unsafe extern "C" fn ovk_nvnTexWriteTexels(
@@ -776,59 +845,73 @@ unsafe extern "C" fn ovk_nvnTexReadTexelsStrided(
     reg: *const NvnCopyRegion,
     data: *mut c_void,
     row_stride: isize,
-    _img_stride: isize,
+    img_stride: isize,
 ) {
     let t = ovk_find_texture(tex_obj);
     if t.is_null() || data.is_null() {
         return;
     }
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as u32 } else { 0 };
-    let layer =
-        if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LAYERS) != 0 { (*view).min_layer as u32 } else { 0 };
     let desc = (*t).to_desc();
-    let Some(geom) = tex_level_geom_layer(&desc, mip, layer) else {
-        return;
-    };
-    if (*t).vk_created && !(*t).content_dirty && (*t).vk_img != VK_NULL_HANDLE {
-        let r = if reg.is_null() {
-            NvnCopyRegion {
-                xoffset: 0,
-                yoffset: 0,
-                zoffset: 0,
-                width: (*t).width,
-                height: (*t).height,
-                depth: (*t).depth,
-            }
-        } else {
-            *reg
-        };
-        crate::ovk_vk::tex::readback_immediate_locked(
-            t,
-            mip as i32,
-            layer as i32,
-            r.xoffset,
-            r.yoffset,
-            r.zoffset,
-            r.width,
-            r.height,
-            r.depth,
-            data as *mut u8,
-            row_stride.max(0) as usize,
-        );
+    let fi = nvn_format_info(desc.format);
+    let (first_layer, layer_count, per_layer_reg) = layered_texel_op_span(&desc, view, reg);
+    if layer_count == 0 {
         return;
     }
 
-    if !(*t).pool.is_null() && (*(*t).pool).in_use {
-        let rows = geom.rows.max(1) as usize;
-        let pitch = if row_stride > 0 { row_stride as usize } else { geom.row_bytes.max(1) as usize };
-        let addr = (*(*t).pool).gpu_base.wrapping_add((*t).pool_offset as u64).wrapping_add(geom.base_offset as u64);
-        let mut avail = 0usize;
-        let src_ptr = ovk_cpu_ptr_range(addr, &mut avail);
-        if !src_ptr.is_null() && avail > 0 {
-            let st = core::slice::from_raw_parts(src_ptr, avail);
-            let lin = core::slice::from_raw_parts_mut(data as *mut u8, pitch * rows);
-            let geom_rel = kanso_abi::OvkLevelGeom { base_offset: 0, ..geom };
-            let _ = deswizzle_level_tegra(&geom_rel, st, lin, pitch);
+    for l in 0..layer_count {
+        let layer = first_layer + l;
+        let Some(geom) = tex_level_geom_layer(&desc, mip, layer) else {
+            return;
+        };
+        let r = per_layer_reg.unwrap_or(NvnCopyRegion {
+            xoffset: 0,
+            yoffset: 0,
+            zoffset: 0,
+            width: geom.width as i32,
+            height: geom.height as i32,
+            depth: geom.depth as i32,
+        });
+        let Some(region) =
+            LevelRegion::from_texels(&geom, &fi, [r.xoffset, r.yoffset, r.zoffset], [r.width, r.height, r.depth])
+        else {
+            return;
+        };
+        let pitch = if row_stride > 0 { row_stride as usize } else { region.bytes as usize };
+        let slice_stride =
+            if img_stride > 0 { img_stride as usize } else { pitch.saturating_mul(region.rows as usize) };
+        let layer_out = (data as *mut u8).add((l as usize).saturating_mul(slice_stride));
+
+        if (*t).vk_created && !(*t).content_dirty && (*t).vk_img != VK_NULL_HANDLE {
+            crate::ovk_vk::tex::readback_immediate_locked(
+                t,
+                mip as i32,
+                layer as i32,
+                r.xoffset,
+                r.yoffset,
+                r.zoffset,
+                r.width,
+                r.height,
+                r.depth,
+                layer_out,
+                row_stride.max(0) as usize,
+            );
+            continue;
+        }
+
+        if !(*t).pool.is_null() && (*(*t).pool).in_use {
+            let rows = geom.rows.max(1) as usize;
+            let read_pitch = if row_stride > 0 { row_stride as usize } else { geom.row_bytes.max(1) as usize };
+            let addr =
+                (*(*t).pool).gpu_base.wrapping_add((*t).pool_offset as u64).wrapping_add(geom.base_offset as u64);
+            let mut avail = 0usize;
+            let src_ptr = ovk_cpu_ptr_range(addr, &mut avail);
+            if !src_ptr.is_null() && avail > 0 {
+                let st = core::slice::from_raw_parts(src_ptr, avail);
+                let lin = core::slice::from_raw_parts_mut(layer_out, read_pitch * rows);
+                let geom_rel = kanso_abi::OvkLevelGeom { base_offset: 0, ..geom };
+                let _ = deswizzle_level_tegra(&geom_rel, st, lin, read_pitch);
+            }
         }
     }
 }
@@ -1891,6 +1974,60 @@ mod tests {
             let mut level0 = alloc::vec![0u8; geom0.linear_bytes];
             assert!(deswizzle_level_tegra(&geom0, &pool_mem, &mut level0, geom0.row_bytes as usize));
             assert!(level0.iter().all(|&b| b == 0x11));
+
+            ovk_nvnTexFinalize(tex);
+            NVN_TABLES.lock().pools.retain(|p| p.key_obj != pool_key);
+        }
+    }
+
+    #[test]
+    fn write_texels_to_cubemap_face_2_updates_only_layer_2_storage() {
+        let mut pool_mem = alloc::vec![0x22u8; 64 * 1024];
+        let pool_obj = [0u8; 64];
+        let mut tex_obj = [0u8; 128];
+        let tex = tex_obj.as_mut_ptr() as *mut c_void;
+        let pool_key = pool_obj.as_ptr() as u64;
+        let gpu_base = 0xB_0000_0000u64;
+
+        unsafe {
+            {
+                let mut tbl = NVN_TABLES.lock();
+                tbl.pools.push(Box::new(crate::ovk_types::OuncePool {
+                    in_use: true,
+                    key_obj: pool_key,
+                    cpu: pool_mem.as_mut_ptr(),
+                    size: pool_mem.len(),
+                    gpu_base,
+                    ..crate::ovk_types::OuncePool::default()
+                }));
+            }
+            let mut tb = NvnTexBuilderShadow::default();
+            ovk_nvnTexBuilderSetDefaults(&mut tb);
+            ovk_nvnTexBuilderSetTarget(&mut tb, 8);
+            ovk_nvnTexBuilderSetSize2D(&mut tb, 8, 8);
+            ovk_nvnTexBuilderSetLevels(&mut tb, 1);
+            ovk_nvnTexBuilderSetFormat(&mut tb, 0x25);
+            ovk_nvnTexBuilderSetStorage(&mut tb, pool_key, 0);
+            assert_eq!(ovk_nvnTexInitialize(tex, &tb), 1);
+            let t_ptr = ovk_find_texture(tex);
+            assert!(!t_ptr.is_null());
+
+            let desc = (*t_ptr).to_desc();
+            let reg = NvnCopyRegion { xoffset: 0, yoffset: 0, zoffset: 2, width: 8, height: 8, depth: 1 };
+            let face_data = alloc::vec![0x7Au8; 8 * 8 * 4];
+            ovk_nvnTexWriteTexels(tex, core::ptr::null(), &reg, face_data.as_ptr() as *const c_void);
+
+            let geom2 = tex_level_geom_layer(&desc, 0, 2).expect("face 2 geom");
+            let mut out2 = alloc::vec![0u8; geom2.linear_bytes];
+            assert!(deswizzle_level_tegra(&geom2, &pool_mem, &mut out2, geom2.row_bytes as usize));
+            assert_eq!(out2, face_data);
+
+            for other in [0u32, 1, 3, 4, 5] {
+                let geom_other = tex_level_geom_layer(&desc, 0, other).expect("other face geom");
+                let mut out_other = alloc::vec![0u8; geom_other.linear_bytes];
+                assert!(deswizzle_level_tegra(&geom_other, &pool_mem, &mut out_other, geom_other.row_bytes as usize));
+                assert!(out_other.iter().all(|&b| b == 0x22), "face {other} should remain untouched");
+            }
 
             ovk_nvnTexFinalize(tex);
             NVN_TABLES.lock().pools.retain(|p| p.key_obj != pool_key);

@@ -364,7 +364,7 @@ unsafe fn copy_buf_to_tex_locked(
     let is_1d = target == 0 || target == 3;
     let is_3d = target == 2;
     let mip = mip_level.max(0) as u32;
-    let (vk_w, vk_h, vk_d, _, vk_mips) = vk_tex_dims(tex);
+    let (vk_w, vk_h, vk_d, vk_layers, vk_mips) = vk_tex_dims(tex);
     if mip >= vk_mips {
         return;
     }
@@ -390,13 +390,16 @@ unsafe fn copy_buf_to_tex_locked(
     };
     let bpp = tex.bpp.max(1) as usize;
     let is_buf_fold = target == 10 && reg.xoffset == 0 && reg.yoffset == 0 && reg.height <= 1 && raw_w > vk_w;
+    let base_layer =
+        if is_3d || target == 10 { 0 } else { region_base_layer(target, reg).min(vk_layers.saturating_sub(1)) };
+    let layer_count = region_layer_count(target, vk_layers, base_layer, reg, false);
 
-    let (ox, oy, oz, cw, ch, cd, total) = if is_buf_fold {
+    let (ox, oy, oz, cw, ch, cd, slice_count, total) = if is_buf_fold {
         let copy_h = raw_w.div_ceil(vk_w).min(vk_h);
         if copy_h == 0 {
             return;
         }
-        (0u32, 0u32, 0u32, vk_w, copy_h, 1u32, (vk_w as usize) * (copy_h as usize) * bpp)
+        (0u32, 0u32, 0u32, vk_w, copy_h, 1u32, 1u32, (vk_w as usize) * (copy_h as usize) * bpp)
     } else {
         let ox = reg.xoffset.max(0) as u32;
         let oy = if is_1d { 0 } else { reg.yoffset.max(0) as u32 };
@@ -410,7 +413,8 @@ unsafe fn copy_buf_to_tex_locked(
         if cw == 0 || ch == 0 || cd == 0 {
             return;
         }
-        (ox, oy, oz, cw, ch, cd, (cw as usize) * (ch as usize) * (cd as usize) * bpp)
+        let scnt = if is_3d { cd } else { layer_count };
+        (ox, oy, oz, cw, ch, cd, scnt, (cw as usize) * (ch as usize) * (scnt as usize) * bpp)
     };
     if total == 0 {
         return;
@@ -438,7 +442,7 @@ unsafe fn copy_buf_to_tex_locked(
         let row_bytes = (cw as usize) * bpp;
         let src_row_stride = if row_stride > 0 { row_stride as usize } else { row_bytes };
         let src_img_stride = if img_stride > 0 { img_stride as usize } else { src_row_stride * (ch as usize) };
-        for z in 0..(cd as usize) {
+        for z in 0..(slice_count as usize) {
             for y in 0..(ch as usize) {
                 let s_off = z * src_img_stride + y * src_row_stride;
                 if s_off + row_bytes <= avail {
@@ -451,13 +455,6 @@ unsafe fn copy_buf_to_tex_locked(
 
     end_rp_locked(sc);
     cmd_transition_tex(sc.cmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    let base_layer = if is_3d || target == 10 {
-        0
-    } else if target == 3 && reg.zoffset <= 0 {
-        reg.yoffset.max(0) as u32
-    } else {
-        reg.zoffset.max(0) as u32
-    };
     let bic = VkBufferImageCopy {
         bufferOffset: off as u64,
         bufferRowLength: 0,
@@ -466,7 +463,7 @@ unsafe fn copy_buf_to_tex_locked(
             aspectMask: if (*dt).is_depth { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT },
             mipLevel: mip,
             baseArrayLayer: base_layer,
-            layerCount: 1,
+            layerCount: layer_count,
         },
         imageOffset: VkOffset3D { x: ox as i32, y: oy as i32, z: oz as i32 },
         imageExtent: VkExtent3D { width: cw, height: ch, depth: cd },
@@ -505,7 +502,7 @@ unsafe fn copy_tex_to_buf_locked(
     let is_1d = target == 0 || target == 3;
     let is_3d = target == 2;
     let mip = mip_level.max(0) as u32;
-    let (vk_w, vk_h, vk_d, _, vk_mips) = vk_tex_dims(tex);
+    let (vk_w, vk_h, vk_d, vk_layers, vk_mips) = vk_tex_dims(tex);
     if mip >= vk_mips {
         return;
     }
@@ -531,13 +528,16 @@ unsafe fn copy_tex_to_buf_locked(
     };
     let bpp = tex.bpp.max(1) as usize;
     let is_buf_fold = target == 10 && reg.xoffset == 0 && reg.yoffset == 0 && reg.height <= 1 && raw_w > vk_w;
+    let base_layer =
+        if is_3d || target == 10 { 0 } else { region_base_layer(target, reg).min(vk_layers.saturating_sub(1)) };
+    let layer_count = region_layer_count(target, vk_layers, base_layer, reg, false);
 
-    let (ox, oy, oz, cw, ch, cd, total) = if is_buf_fold {
+    let (ox, oy, oz, cw, ch, cd, slice_count, total) = if is_buf_fold {
         let copy_h = raw_w.div_ceil(vk_w).min(vk_h);
         if copy_h == 0 {
             return;
         }
-        (0u32, 0u32, 0u32, vk_w, copy_h, 1u32, (vk_w as usize) * (copy_h as usize) * bpp)
+        (0u32, 0u32, 0u32, vk_w, copy_h, 1u32, 1u32, (vk_w as usize) * (copy_h as usize) * bpp)
     } else {
         let ox = reg.xoffset.max(0) as u32;
         let oy = if is_1d { 0 } else { reg.yoffset.max(0) as u32 };
@@ -551,7 +551,8 @@ unsafe fn copy_tex_to_buf_locked(
         if cw == 0 || ch == 0 || cd == 0 {
             return;
         }
-        (ox, oy, oz, cw, ch, cd, (cw as usize) * (ch as usize) * (cd as usize) * bpp)
+        let scnt = if is_3d { cd } else { layer_count };
+        (ox, oy, oz, cw, ch, cd, scnt, (cw as usize) * (ch as usize) * (scnt as usize) * bpp)
     };
     if total == 0 {
         return;
@@ -563,13 +564,6 @@ unsafe fn copy_tex_to_buf_locked(
     end_rp_locked(sc);
     let prev = tex.vk_layout;
     cmd_transition_tex(sc.cmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    let base_layer = if is_3d || target == 10 {
-        0
-    } else if target == 3 && reg.zoffset <= 0 {
-        reg.yoffset.max(0) as u32
-    } else {
-        reg.zoffset.max(0) as u32
-    };
     let bic = VkBufferImageCopy {
         bufferOffset: 0,
         bufferRowLength: 0,
@@ -578,7 +572,7 @@ unsafe fn copy_tex_to_buf_locked(
             aspectMask: if tex.is_depth { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT },
             mipLevel: mip,
             baseArrayLayer: base_layer,
-            layerCount: 1,
+            layerCount: layer_count,
         },
         imageOffset: VkOffset3D { x: ox as i32, y: oy as i32, z: oz as i32 },
         imageExtent: VkExtent3D { width: cw, height: ch, depth: cd },
@@ -600,7 +594,7 @@ unsafe fn copy_tex_to_buf_locked(
         let row_bytes = (cw as usize) * bpp;
         let dst_row_stride = if row_stride > 0 { row_stride as usize } else { row_bytes };
         let dst_img_stride = if img_stride > 0 { img_stride as usize } else { dst_row_stride * (ch as usize) };
-        for z in 0..(cd as usize) {
+        for z in 0..(slice_count as usize) {
             for y in 0..(ch as usize) {
                 let d_off = z * dst_img_stride + y * dst_row_stride;
                 if d_off + row_bytes <= avail {
@@ -619,12 +613,33 @@ unsafe fn copy_tex_to_buf_locked(
 }
 
 pub(crate) fn region_base_layer(target: i32, reg: &kanso_vk::nvn_shadow::NvnCopyRegion) -> u32 {
-    if target == 2 {
+    if target == 2 || target == 10 {
         0
     } else if target == 3 && reg.zoffset <= 0 {
         reg.yoffset.max(0) as u32
     } else {
         reg.zoffset.max(0) as u32
+    }
+}
+
+pub(crate) fn region_layer_count(
+    target: i32,
+    total_layers: u32,
+    base_layer: u32,
+    reg: &kanso_vk::nvn_shadow::NvnCopyRegion,
+    default_all: bool,
+) -> u32 {
+    if target == 2 || target == 10 || !matches!(target, 3 | 4 | 6 | 8 | 9) {
+        return 1;
+    }
+    let raw = if target == 3 { reg.height } else { reg.depth };
+    let avail = total_layers.saturating_sub(base_layer).max(1);
+    if raw > 0 {
+        (raw as u32).min(avail).max(1)
+    } else if default_all {
+        avail
+    } else {
+        1
     }
 }
 
@@ -822,7 +837,7 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
         }
         OvkCmd::ClearColor { idx, is_int, rgba, u32_val, .. } => {
             TOTAL_CLEARS.fetch_add(1, Ordering::Relaxed);
-            if ensure_rp_active_locked(sc, st, false) && *idx >= 0 && (*idx as usize) < sc.cur_num_colors {
+            if ensure_rp_active_locked(sc, st, false, 0) && *idx >= 0 && (*idx as usize) < sc.cur_num_colors {
                 let mut cv = VkClearValue::default();
                 if *is_int {
                     cv.color.uint32 = *u32_val;
@@ -844,7 +859,7 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
             }
         }
         OvkCmd::ClearDepth { depth, depth_mask, stencil, stencil_mask } => {
-            if ensure_rp_active_locked(sc, st, false) && !sc.cur_rt_depth.is_null() {
+            if ensure_rp_active_locked(sc, st, false, 0) && !sc.cur_rt_depth.is_null() {
                 let aspect = aspect_mask_for_clear(*depth_mask, *stencil_mask, sc.cur_has_depth, sc.cur_has_stencil);
                 if aspect != 0 {
                     let mut cv = VkClearValue::default();
@@ -1128,12 +1143,15 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
             if !ct.is_null() && ensure_texture_locked(ct) {
                 end_rp_locked(sc);
                 cmd_transition_tex(sc.cmd, ct, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                let (_, _, _, vk_layers, _) = vk_tex_dims(&*ct);
+                let base_layer = region_base_layer((*ct).target, reg).min(vk_layers.saturating_sub(1));
+                let layer_count = region_layer_count((*ct).target, vk_layers, base_layer, reg, true);
                 let rng = VkImageSubresourceRange {
                     aspectMask: image_aspect_for_tex(&*ct),
                     baseMipLevel: (*mip_level).max(0) as u32,
                     levelCount: 1,
-                    baseArrayLayer: region_base_layer((*ct).target, reg),
-                    layerCount: 1,
+                    baseArrayLayer: base_layer,
+                    layerCount: layer_count,
                 };
                 if (*ct).is_depth || (*ct).has_stencil {
                     let dsv = VkClearDepthStencilValue { depth: rgba[0], stencil: u32_val[1] };
@@ -1729,5 +1747,23 @@ mod tests {
             OVK_VK.lock().gpu_written_ssbos.retain(|r| r.addr != gpu_base + 32);
             crate::ovk_nvn::NVN_TABLES.lock().pools.retain(|p| p.key_obj != pool_key);
         }
+    }
+
+    #[test]
+    fn region_layer_count_handles_cube_single_all_and_2d_3d() {
+        let one_face = kanso_vk::nvn_shadow::NvnCopyRegion { zoffset: 2, depth: 1, ..Default::default() };
+        assert_eq!(region_layer_count(8, 6, 2, &one_face, true), 1);
+        assert_eq!(region_layer_count(8, 6, 2, &one_face, false), 1);
+
+        let unset = kanso_vk::nvn_shadow::NvnCopyRegion { zoffset: 1, depth: 0, ..Default::default() };
+        assert_eq!(region_layer_count(8, 6, 1, &unset, true), 5);
+        assert_eq!(region_layer_count(8, 6, 1, &unset, false), 1);
+
+        let clamped = kanso_vk::nvn_shadow::NvnCopyRegion { zoffset: 4, depth: 6, ..Default::default() };
+        assert_eq!(region_layer_count(8, 6, 4, &clamped, true), 2);
+
+        // 2D and 3D always resolve to layer_count = 1.
+        assert_eq!(region_layer_count(1, 1, 0, &clamped, true), 1);
+        assert_eq!(region_layer_count(2, 1, 0, &clamped, true), 1);
     }
 }

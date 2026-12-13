@@ -15,7 +15,9 @@ use kanso_vk::nvn_shadow::{NvnCopyRegion, NvnTexViewShadow, OVK_VIEW_HAS_LAYERS,
 use kanso_vk::origin::align_cmd_block_4_to_8;
 use kanso_vk::target_layers::recorded_target_layer;
 
-use crate::ovk_nvn::{cb_from_index, cb_to_index, ovk_find_cb, ovk_find_samp_pool, ovk_find_tex_pool, NVN_TABLES};
+use crate::ovk_nvn::{
+    cb_from_index, cb_to_index, ovk_find_cb, ovk_find_samp_pool, ovk_find_tex_pool, ovk_find_texture, NVN_TABLES,
+};
 use crate::ovk_types::{free_batches_in_chunk, CmdMemChunk, OunceCmdBuf, RecordedCmdBatch};
 use crate::shims::core::log_rust;
 
@@ -378,6 +380,39 @@ unsafe extern "C" fn ovk_nvnCbClearDepthStencil(
     );
 }
 
+pub(crate) fn apply_view_layers_to_region(
+    tex_target: i32,
+    view: Option<&NvnTexViewShadow>,
+    reg: Option<NvnCopyRegion>,
+) -> NvnCopyRegion {
+    let mut r = reg.unwrap_or_default();
+    if let Some(v) = view {
+        if (v.flags & OVK_VIEW_HAS_LAYERS) != 0 {
+            if tex_target == 3 {
+                r.yoffset = r.yoffset.saturating_add(v.min_layer as i32);
+                if r.height <= 0 && v.num_layers > 0 {
+                    r.height = v.num_layers as i32;
+                }
+            } else if tex_target != 10 {
+                r.zoffset = r.zoffset.saturating_add(v.min_layer as i32);
+                if r.depth <= 0 && v.num_layers > 0 {
+                    r.depth = v.num_layers as i32;
+                }
+            }
+        }
+    }
+    r
+}
+
+unsafe fn tex_target_of(tex: *const c_void) -> i32 {
+    let t = ovk_find_texture(tex);
+    if t.is_null() {
+        1
+    } else {
+        (*t).target
+    }
+}
+
 unsafe extern "C" fn ovk_nvnCbClearTex(
     cb: *mut c_void,
     tex: *const c_void,
@@ -390,11 +425,16 @@ unsafe extern "C" fn ovk_nvnCbClearTex(
         return;
     }
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as i32 } else { 0 };
+    let adj_reg = apply_view_layers_to_region(
+        tex_target_of(tex),
+        if view.is_null() { None } else { Some(&*view) },
+        if reg.is_null() { None } else { Some(*reg) },
+    );
     cb_push_cmd(
         cb,
         OvkCmd::ClearTex {
             tex: tex as usize as u64,
-            reg: if reg.is_null() { NvnCopyRegion::default() } else { *reg },
+            reg: adj_reg,
             mip_level: mip,
             is_int: false,
             rgba: *rgba,
@@ -415,11 +455,16 @@ unsafe extern "C" fn ovk_nvnCbClearTexi(
         return;
     }
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as i32 } else { 0 };
+    let adj_reg = apply_view_layers_to_region(
+        tex_target_of(tex),
+        if view.is_null() { None } else { Some(&*view) },
+        if reg.is_null() { None } else { Some(*reg) },
+    );
     cb_push_cmd(
         cb,
         OvkCmd::ClearTex {
             tex: tex as usize as u64,
-            reg: if reg.is_null() { NvnCopyRegion::default() } else { *reg },
+            reg: adj_reg,
             mip_level: mip,
             is_int: true,
             rgba: [0.0; 4],
@@ -705,12 +750,17 @@ unsafe extern "C" fn ovk_nvnCbCopyBufToTex(
 ) {
     let c = find_or_alloc_cb(cb);
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as i32 } else { 0 };
+    let adj_reg = apply_view_layers_to_region(
+        tex_target_of(dst_tex),
+        if view.is_null() { None } else { Some(&*view) },
+        if reg.is_null() { None } else { Some(*reg) },
+    );
     cb_push_cmd(
         cb,
         OvkCmd::CopyBufToTex {
             src_addr: src,
             dst_tex: dst_tex as usize as u64,
-            reg: if reg.is_null() { NvnCopyRegion::default() } else { *reg },
+            reg: adj_reg,
             mip_level: mip,
             row_stride: if c.is_null() { 0 } else { (*c).copy_row_stride },
             img_stride: if c.is_null() { 0 } else { (*c).copy_image_stride },
@@ -733,13 +783,23 @@ unsafe extern "C" fn ovk_nvnCbCopyTexToTex(
         if !sview.is_null() && ((*sview).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*sview).min_level as i32 } else { 0 };
     let dst_mip =
         if !dview.is_null() && ((*dview).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*dview).min_level as i32 } else { 0 };
+    let adj_sreg = apply_view_layers_to_region(
+        tex_target_of(stex),
+        if sview.is_null() { None } else { Some(&*sview) },
+        if sreg.is_null() { None } else { Some(*sreg) },
+    );
+    let adj_dreg = apply_view_layers_to_region(
+        tex_target_of(dtex),
+        if dview.is_null() { None } else { Some(&*dview) },
+        if dreg.is_null() { None } else { Some(*dreg) },
+    );
     cb_push_cmd(
         cb,
         OvkCmd::CopyTexToTex {
             src_tex: stex as usize as u64,
             dst_tex: dtex as usize as u64,
-            src_reg: if sreg.is_null() { NvnCopyRegion::default() } else { *sreg },
-            dst_reg: if dreg.is_null() { NvnCopyRegion::default() } else { *dreg },
+            src_reg: adj_sreg,
+            dst_reg: adj_dreg,
             src_mip,
             dst_mip,
             flags,
@@ -757,12 +817,17 @@ unsafe extern "C" fn ovk_nvnCbCopyTexToBuf(
 ) {
     let c = find_or_alloc_cb(cb);
     let mip = if !view.is_null() && ((*view).flags & OVK_VIEW_HAS_LEVELS) != 0 { (*view).min_level as i32 } else { 0 };
+    let adj_reg = apply_view_layers_to_region(
+        tex_target_of(src_tex),
+        if view.is_null() { None } else { Some(&*view) },
+        if reg.is_null() { None } else { Some(*reg) },
+    );
     cb_push_cmd(
         cb,
         OvkCmd::CopyTexToBuf {
             src_tex: src_tex as usize as u64,
             dst_addr: dst,
-            reg: if reg.is_null() { NvnCopyRegion::default() } else { *reg },
+            reg: adj_reg,
             mip_level: mip,
             row_stride: if c.is_null() { 0 } else { (*c).copy_row_stride },
             img_stride: if c.is_null() { 0 } else { (*c).copy_image_stride },
@@ -1499,5 +1564,29 @@ mod tests {
             assert!(resolve_recorded_cmds(second).is_none());
             ovk_nvnCbFinalize(cb);
         }
+    }
+
+    #[test]
+    fn apply_view_layers_to_region_offsets_cubemap_and_1d_array() {
+        let mut cube_view = NvnTexViewShadow::default();
+        cube_view.set_layers(3, 1);
+        assert_eq!(
+            apply_view_layers_to_region(8, Some(&cube_view), None),
+            NvnCopyRegion { zoffset: 3, depth: 1, ..NvnCopyRegion::default() }
+        );
+        let partial = NvnCopyRegion { xoffset: 4, yoffset: 8, zoffset: 1, width: 16, height: 16, depth: 2 };
+        assert_eq!(
+            apply_view_layers_to_region(8, Some(&cube_view), Some(partial)),
+            NvnCopyRegion { xoffset: 4, yoffset: 8, zoffset: 4, width: 16, height: 16, depth: 2 }
+        );
+
+        let mut arr1d_view = NvnTexViewShadow::default();
+        arr1d_view.set_layers(2, 3);
+        assert_eq!(
+            apply_view_layers_to_region(3, Some(&arr1d_view), None),
+            NvnCopyRegion { yoffset: 2, height: 3, ..NvnCopyRegion::default() }
+        );
+        // Buffer textures (target=10) never receive array layer offsets.
+        assert_eq!(apply_view_layers_to_region(10, Some(&cube_view), Some(partial)), partial);
     }
 }
