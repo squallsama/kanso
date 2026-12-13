@@ -2366,7 +2366,8 @@ impl KansoApp {
         self.game_graphics_preset =
             tid.as_deref().map(|t| load_game_graphics_preset(fs, t)).unwrap_or(GameGraphicsPreset::Auto);
         self.game_upscaler = tid.as_deref().map(|t| load_game_upscaler(fs, t)).unwrap_or(GameUpscaler::Auto);
-        self.switch2_launch_mode = tid.as_deref().map(|t| load_switch2_launch_mode(fs, t)).unwrap_or(Switch2LaunchMode::Direct);
+        self.switch2_launch_mode =
+            tid.as_deref().map(|t| load_switch2_launch_mode(fs, t)).unwrap_or(Switch2LaunchMode::Direct);
     }
 
     fn activate_game_page_row(&mut self, fs: &dyn PlatformFs, sys: &dyn PlatformSys) {

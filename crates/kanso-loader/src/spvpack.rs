@@ -477,7 +477,7 @@ impl Sha256 {
     #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
     unsafe fn compress_hw(state: &mut [u32; 8], block: &[u8; 64]) {
         use core::arch::aarch64::{
-            vaddq_u32, vld1q_u32, vld1q_u8, vrev32q_u8, vreinterpretq_u32_u8, vsha256h2q_u32, vsha256hq_u32,
+            vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32, vsha256hq_u32,
             vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
         };
         let abcd_init = vld1q_u32(state.as_ptr());

@@ -533,6 +533,9 @@ pub struct Classification {
     pub crash: Option<CrashFacts>,
     /// The last lines of loader.log (without heartbeats) when the game did not boot.
     pub last_log_lines: Vec<String>,
+    /// New system reports observed between launch and MTP return, independent of the loader outcome.
+    /// None means there was no reliable pair of snapshots.
+    pub new_hos_reports: Option<Vec<String>>,
 }
 
 impl Classification {
@@ -552,6 +555,7 @@ impl Classification {
             missing_nvn: MissingNvn::default(),
             crash: None,
             last_log_lines: Vec::new(),
+            new_hos_reports: None,
         }
     }
 }
@@ -612,6 +616,7 @@ pub fn classify(run_result: Option<&str>, loader_log: Option<&str>, crash_log: O
                 missing_nvn: rr.missing_nvn,
                 crash: crash_facts,
                 last_log_lines: lines,
+                new_hos_reports: None,
             };
         }
     };
@@ -625,6 +630,7 @@ pub fn classify(run_result: Option<&str>, loader_log: Option<&str>, crash_log: O
         missing_nvn: rr.missing_nvn,
         crash: crash_facts,
         last_log_lines: if booted { Vec::new() } else { lines },
+        new_hos_reports: None,
     }
 }
 
@@ -695,6 +701,41 @@ fn log_cell(lines: &[String]) -> String {
     lines[from..].iter().map(|l| md_cell(&one_line(l, 120))).collect::<Vec<_>>().join("<br>")
 }
 
+/// The menu appends reports to the index. Never attribute an old report to this run if
+/// the file was truncated or replaced. Distinct reports can have the same time and code.
+pub fn new_hos_reports(before: &[u8], after: &[u8]) -> Option<Vec<String>> {
+    if !before.is_empty() && !before.ends_with(b"\n") {
+        return None;
+    }
+    let added = std::str::from_utf8(after.strip_prefix(before)?).ok()?;
+    if !added.is_empty() && !added.ends_with('\n') {
+        return None;
+    }
+    added
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?.parse::<u64>().ok()?;
+            let code = fields.next()?;
+            let id = fields.next_back()?;
+            if id.len() != 40 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(code.to_string())
+        })
+        .collect()
+}
+
+/// An unchanged index is ambiguous: the menu may have failed to query the report
+/// service or save its index. Only a successful import confirms an empty delta.
+pub fn checked_hos_reports(before: &[u8], after: &[u8], status: &str) -> Option<Vec<String>> {
+    let reports = new_hos_reports(before, after)?;
+    if reports.is_empty() && status.trim() != "copied 0 new report(s)" {
+        return None;
+    }
+    Some(reports)
+}
+
 /// The Markdown table: title id, folder name, outcome, time to first frame, presents, where it
 /// stopped; for a run that did not boot the crash place as module+offset, the last SVC and the
 /// last log lines (more of them in `crash_section`); and the number of NVN functions the game
@@ -712,6 +753,11 @@ pub fn markdown_table(rows: &[SummaryRow]) -> String {
         }
         if c.source == ResultSource::RunResultStillRunning {
             outcome.push_str(" (run.result: running)");
+        }
+        if let Some(codes) = &c.new_hos_reports
+            && !codes.is_empty()
+        {
+            outcome.push_str(&format!(" (new HOS reports: {})", codes.join(", ")));
         }
         let crash = c.crash.as_ref();
         s.push_str(&format!(
@@ -1322,6 +1368,37 @@ mod tests {
         assert_eq!(c.stopped_at.as_deref(), Some("batch #2 running 170000ms in sync"));
         let c = classify(Some("status=exit\npresents=33\n"), None, None);
         assert_eq!(c.outcome, Outcome::GameExited { presents: Some(33) });
+    }
+
+    #[test]
+    fn a_failed_report_import_is_not_a_clean_return() {
+        assert_eq!(checked_hos_reports(b"", b"", "erpt:r gave no manager\n"), None);
+        assert_eq!(checked_hos_reports(b"", b"", "copied 2 new report(s)\n"), None);
+        assert_eq!(checked_hos_reports(b"", b"", "copied 0 new report(s)\n"), Some(vec![]));
+        let added = b"1797083971 2010-0003 unknown 1234567890123456789012345678901234567890\n";
+        assert_eq!(checked_hos_reports(b"", added, "partial import\n").unwrap(), ["2010-0003"]);
+    }
+
+    #[test]
+    fn system_reports_can_follow_a_completed_test() {
+        let old = b"123 2168-0002 data abort 0123456789012345678901234567890123456789\n";
+        let added = b"124 2010-0003 unknown 1234567890123456789012345678901234567890\n124 2010-0003 unknown 2234567890123456789012345678901234567890\n";
+        let after = [old.as_slice(), added.as_slice()].concat();
+        assert_eq!(new_hos_reports(old, &after).unwrap(), ["2010-0003", "2010-0003"]);
+        assert_eq!(new_hos_reports(old, old), Some(Vec::new()));
+        assert_eq!(new_hos_reports(old, added), None);
+        assert_eq!(new_hos_reports(old, &after[..after.len() - 1]), None);
+        let mut classification = classify(Some("status=done\npresents=153\nfirst_frame_ms=10995\n"), None, None);
+        classification.new_hos_reports = new_hos_reports(b"", added);
+        let rows = [SummaryRow {
+            title_id: "01006a800016e000".into(),
+            folder: "Smash".into(),
+            device_dir: "/games/switch1/Smash".into(),
+            classification,
+            wall_ms: 32000,
+            files: vec![],
+        }];
+        assert!(markdown_table(&rows).contains("booted (new HOS reports: 2010-0003, 2010-0003)"));
     }
 
     #[test]

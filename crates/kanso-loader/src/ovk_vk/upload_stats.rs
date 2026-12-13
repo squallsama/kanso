@@ -40,9 +40,14 @@ pub enum Reason {
     FlushTexels = 4,
     /// The CPU changed a linear texture (`cpu_linear`).
     CpuLinear = 5,
+    /// Initial data supplied directly by the texture builder, outside batch replay.
+    Packaged = 6,
+    /// A direct write of a texture region.
+    Immediate = 7,
 }
 
-const REASONS: [&str; 6] = ["new", "pool-flush", "map-virtual", "watch", "flush-texels", "cpu-linear"];
+const REASONS: [&str; 8] =
+    ["new", "pool-flush", "map-virtual", "watch", "flush-texels", "cpu-linear", "packaged", "immediate"];
 
 /// What the upload buffer is filled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +118,11 @@ impl UploadStats {
             tex_count: [const { AtomicU32::new(0) }; SLOTS],
             tex_reason: [const { AtomicU8::new(0) }; SLOTS],
         }
+    }
+
+    /// Anchor the first report to renderer startup, not the console's boot time.
+    pub fn start_window(&self, now_ms: u64) {
+        let _ = self.since_ms.compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Sets the source of the uploads that follow. `key` names the item in the list of the biggest: the texture's key
@@ -280,6 +290,23 @@ mod tests {
         let mut again: Vec<String> = Vec::new();
         s.report_and_reset(1300, &mut |a| again.push(a.to_string()));
         assert!(again[0].contains("vertex=0.0") && again[0].ends_with("most:"), "{}", again[0]);
+    }
+
+    #[test]
+    fn direct_texture_writes_are_separate_from_other_uploads_and_system_uptime() {
+        let stats = UploadStats::new();
+        stats.start_window(149_440_000);
+        stats.set(Source::Texture, Reason::Packaged as u8, 42);
+        stats.add(128 << 20);
+        stats.set(Source::Texture, Reason::Immediate as u8, 43);
+        stats.add(8 << 20);
+        stats.clear_source();
+        stats.start_window(149_442_000);
+        stats.report_and_reset(149_443_111, &mut |line| {
+            let text = line.to_string();
+            assert!(text.starts_with("[upload] MiB taken in 3111 ms: other=0.0"));
+            assert!(text.contains("packaged=128.0 immediate=8.0"));
+        });
     }
 
     #[test]

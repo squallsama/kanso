@@ -711,7 +711,11 @@ unsafe fn run_main(argc: c_int, argv: *const *const c_char) -> c_int {
         return 0;
     }
 
-    if let Some((total_mib, short_mib)) = crate::heap_plan::s1_too_small() {
+    use crate::heap_plan::{donor_fit, s1_too_small, DonorFit};
+    let mut donor_page_tables = 0u64;
+    let rc = svcGetInfo(&mut donor_page_tables, INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL, CUR_PROCESS_HANDLE, 0);
+    let fit = donor_fit(s1_too_small(), (rc == 0).then_some(donor_page_tables), game_page_tables);
+    if let DonorFit::InsufficientHeap { total_mib, short_mib } = fit {
         kanso_shims_init(&cfg);
         log_rust(format_args!("{}", crate::heap_plan::s1_fit_line()));
         let detail = format!(
@@ -723,28 +727,6 @@ unsafe fn run_main(argc: c_int, argv: *const *const c_char) -> c_int {
         return 1;
     }
 
-    let mut donor_page_tables = 0u64;
-    let _ = svcGetInfo(&mut donor_page_tables, INFO_TYPE_SYSTEM_RESOURCE_SIZE_TOTAL, CUR_PROCESS_HANDLE, 0);
-    let page_tables_short = crate::heap_plan::page_tables_short(donor_page_tables, game_page_tables);
-    if page_tables_short > 0 {
-        kanso_shims_init(&cfg);
-        log_rust(format_args!(
-            "page tables: the game asks for {} KiB, the donor title gives {} KiB: stopped before the game",
-            game_page_tables >> 10,
-            donor_page_tables >> 10
-        ));
-        let detail = format!(
-            "This game asks for {} MiB of memory for page tables; the donor title gives {} MiB. \
-             Start it with a donor title that gives at least {} MiB (most large games do).",
-            game_page_tables.div_ceil(1 << 20),
-            donor_page_tables >> 20,
-            game_page_tables.div_ceil(1 << 20)
-        );
-        show_fatal_error("The donor title is too small for this game", &detail);
-        kanso_shims_shutdown();
-        return 1;
-    }
-
     write_early_breadcrumb("STAGE1: pre-linker\n", false);
     let boot_freq = arm_get_system_tick_freq().max(1);
     let t_boot0 = arm_get_system_tick();
@@ -752,6 +734,13 @@ unsafe fn run_main(argc: c_int, argv: *const *const c_char) -> c_int {
     set_active_linker(Some(&mut linker as *mut Linker));
     kanso_shims_init(&cfg);
     let t_shims_ms = (arm_get_system_tick().wrapping_sub(t_boot0) * 1000) / boot_freq;
+    if fit == DonorFit::SmallerReservation {
+        log_rust(format_args!(
+            "system resource: game reserves {} KiB, donor provides {} KiB; continuing with the donor's budget",
+            game_page_tables >> 10,
+            donor_page_tables >> 10
+        ));
+    }
     set_addr_formatter(Some(format_addr_c));
     register_all(&mut linker, is_switch2);
     crate::movie_trace::register(&mut linker);

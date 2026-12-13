@@ -110,10 +110,10 @@ pub fn command(name: &'static str, draws: u32) {
     DRAWS.store(draws, Ordering::Relaxed);
 }
 
-/// The command that [`command`] named is done.
+/// Account for all chunks of a coalesced update in the original command count.
 #[inline]
-pub fn command_done() {
-    CMD_DONE.fetch_add(1, Ordering::Relaxed);
+pub fn commands_done(count: usize) {
+    CMD_DONE.fetch_add(count as u32, Ordering::Relaxed);
 }
 
 /// The batch is done. Returns its duration in milliseconds.
@@ -299,7 +299,7 @@ mod tests {
         batch_begin(2);
         buffer(3);
         command("BindProgram", 0);
-        command_done();
+        commands_done(1);
         command("DrawElements", 1);
         let s = snapshot();
         assert!(s.running_ms.is_some());

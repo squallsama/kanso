@@ -37,7 +37,7 @@ use crate::ovk_vk::core::{
 };
 use crate::ovk_vk::pipe::{
     get_or_create_compute_pipe_locked, get_or_create_fb_locked, get_or_create_gfx_pipe_locked,
-    get_or_create_render_pass_locked, get_or_create_sampler,
+    get_or_create_render_pass_locked, samplers_for_slot,
 };
 use crate::ovk_vk::pipe_record::{note_rp_drop, note_stage_missing, note_unresolved_in};
 use crate::ovk_vk::tex::{
@@ -98,21 +98,25 @@ pub(crate) unsafe fn resolve_tex_handle(
     out_sampler: Option<&mut VkSampler>,
 ) -> *mut OunceTexture {
     let tid = (handle & 0xFFFF_FFFF) as usize;
-    let sid = ((handle >> 32) & 0xFFFF_FFFF) as usize;
-    if let Some(os) = out_sampler {
-        *os = resolve_sep_samp_handle(sid as u64);
-    }
     let tbl = NVN_TABLES.lock();
-    let Some(slot) = tbl.tex_slots.get(tid) else {
-        if let Some(osi) = out_slot_idx {
-            *osi = None;
-        }
-        return null_mut();
-    };
+    let slot = tbl.tex_slots.get(tid);
     if let Some(osi) = out_slot_idx {
-        *osi = Some(tid);
+        *osi = slot.map(|_| tid);
     }
-    slot.tex
+    let tex = slot.map_or(null_mut(), |s| s.tex);
+    if let Some(os) = out_sampler {
+        // Registered combined handles normally have both objects ready. Resolve them under
+        // one table lock; the fallback can create a Vulkan sampler, so it must run unlocked.
+        let sid = handle >> 32;
+        if let Some(s) = tbl.samp_slots.get(sid as usize).filter(|s| s.has_sampler && s.sampler != VK_NULL_HANDLE) {
+            *os = if s.depth_sampler != VK_NULL_HANDLE && uses_depth_aspect(tex) { s.depth_sampler } else { s.sampler };
+        } else {
+            let depth = uses_depth_aspect(tex);
+            drop(tbl);
+            *os = resolve_sampler(sid, depth);
+        }
+    }
+    tex
 }
 
 pub(crate) unsafe fn resolve_sep_tex_handle(
@@ -133,13 +137,21 @@ pub(crate) unsafe fn resolve_sep_tex_handle(
     slot.tex
 }
 
-/// Whether the game has bound a texture to the slot that binding `b` of stage slot `ns` reads.
-pub(crate) fn tex_slot_is_bound(st: &OvkReplayState, ns: usize, b: &ShaderBindingRecord) -> bool {
-    match b.tex_slot() {
-        TexSlot::Separate(i) => st.sep_tex_bound[ns][i],
-        TexSlot::Combined(i) => st.tex_bound[ns][i],
-        TexSlot::None => false,
+/// Assemble the two pool indices before touching the tables. Separate bindings (Octopath II)
+/// and combined handles (Smash) can then use the same single-lock lookup. Sampler zero is valid.
+fn sampled_handle(st: &OvkReplayState, ns: usize, b: &ShaderBindingRecord) -> Option<(u64, bool)> {
+    let (handle, combined) = match b.tex_slot() {
+        TexSlot::Separate(i) if st.sep_tex_bound[ns][i] => (st.sep_tex_handle[ns][i] & 0xffff_ffff, false),
+        TexSlot::Combined(i) if st.tex_bound[ns][i] => (st.tex_handle[ns][i], true),
+        _ => return None,
+    };
+    if b.kind == 2 {
+        return Some((handle, false));
     }
+    if let Some(i) = b.sep_sampler_index().filter(|&i| st.sep_samp_bound[ns][i]) {
+        return Some(((handle & 0xffff_ffff) | (st.sep_samp_handle[ns][i] << 32), true));
+    }
+    Some((handle, combined))
 }
 
 /// The texture that binding `b` of the shader in stage slot `ns` reads, or null when no texture is bound
@@ -173,12 +185,58 @@ pub(crate) unsafe fn bound_texture(
     }
 }
 
+unsafe fn uses_depth_aspect(tex: *const OunceTexture) -> bool {
+    !tex.is_null() && (*tex).is_depth && !((*tex).has_stencil && (*tex).depth_stencil_mode == 1)
+}
+
+unsafe fn resolve_sampled_tex_single_lock(
+    handle: u64,
+    need_sampler: bool,
+    default_sampler: VkSampler,
+) -> (*mut OunceTexture, Option<usize>, bool, crate::vk_ffi::VkImageView, VkSampler) {
+    let tid = (handle & 0xFFFF_FFFF) as usize;
+    let sid = handle >> 32;
+    let (tex, slot_idx, has_view, slot_view, cached_smp) = {
+        let tbl = NVN_TABLES.lock();
+        let slot = tbl.tex_slots.get(tid);
+        let tex = slot.map_or(null_mut(), |s| s.tex);
+        let has_view = slot.is_some_and(|s| s.has_view);
+        let slot_view = slot.map_or(VK_NULL_HANDLE, |s| s.vk_view);
+        let cached_smp = if need_sampler {
+            let depth = uses_depth_aspect(tex);
+            tbl.samp_slots.get(sid as usize).filter(|s| s.has_sampler && s.sampler != VK_NULL_HANDLE).map(|s| {
+                if depth && s.depth_sampler != VK_NULL_HANDLE {
+                    s.depth_sampler
+                } else {
+                    s.sampler
+                }
+            })
+        } else {
+            Some(default_sampler)
+        };
+        (tex, slot.map(|_| tid), has_view, slot_view, cached_smp)
+    };
+    let smp = match cached_smp {
+        Some(s) => s,
+        None => resolve_sampler(sid, uses_depth_aspect(tex)),
+    };
+    (tex, slot_idx, has_view, slot_view, smp)
+}
+
 pub(crate) unsafe fn resolve_sep_samp_handle(handle: u64) -> VkSampler {
+    resolve_sampler(handle, false)
+}
+
+unsafe fn resolve_sampler(handle: u64, depth: bool) -> VkSampler {
     let sid = (handle & 0xFFFF_FFFF) as usize;
     let (has_sampler, params, cached) = {
         let tbl = NVN_TABLES.lock();
         match tbl.samp_slots.get(sid) {
-            Some(s) => (s.has_sampler, s.params, s.sampler),
+            Some(s) => (
+                s.has_sampler,
+                s.params,
+                if depth && s.depth_sampler != VK_NULL_HANDLE { s.depth_sampler } else { s.sampler },
+            ),
             None => (false, Default::default(), VK_NULL_HANDLE),
         }
     };
@@ -188,12 +246,17 @@ pub(crate) unsafe fn resolve_sep_samp_handle(handle: u64) -> VkSampler {
     if cached != VK_NULL_HANDLE {
         return cached;
     }
-    let smp = get_or_create_sampler(&params);
+    let (smp, depth_smp) = samplers_for_slot(&params);
     let mut tbl = NVN_TABLES.lock();
-    if let Some(s) = tbl.samp_slots.get_mut(sid) {
+    if let Some(s) = tbl.samp_slots.get_mut(sid).filter(|s| s.params == params && s.has_sampler) {
         s.sampler = smp;
+        s.depth_sampler = depth_smp;
     }
-    smp
+    if depth && depth_smp != VK_NULL_HANDLE {
+        depth_smp
+    } else {
+        smp
+    }
 }
 
 pub(crate) unsafe fn end_rp_locked(sc: &mut OvkSubmitCtx) {
@@ -205,6 +268,8 @@ pub(crate) unsafe fn end_rp_locked(sc: &mut OvkSubmitCtx) {
         sc.rp_active = false;
         sc.cur_rp = VK_NULL_HANDLE;
         sc.cur_fb = VK_NULL_HANDLE;
+        sc.cur_pipe = VK_NULL_HANDLE;
+        sc.cur_pipe_layout = VK_NULL_HANDLE;
         sc.cur_num_colors = 0;
         sc.cur_rt_colors = [null_mut(); OVK_MAX_COLOR_TARGETS];
         sc.cur_rt_depth = null_mut();
@@ -213,6 +278,8 @@ pub(crate) unsafe fn end_rp_locked(sc: &mut OvkSubmitCtx) {
         sc.cur_has_stencil = false;
         sc.dyn_vp_set = false;
         sc.dyn_sc_set = false;
+        sc.dyn_blend_set = false;
+        sc.dyn_stencil_set = false;
         if crate::ovk_vk::diag_frame::is_capturing() && !sample_rt0.is_null() {
             crate::ovk_vk::diag_frame::sample_color_target_locked(sc, sample_rt0, "end_rp");
         }
@@ -272,14 +339,13 @@ unsafe fn is_active_rt_locked(sc: &OvkSubmitCtx, t: *const OunceTexture) -> bool
     is_active_color_rt_locked(sc, t) || is_active_depth_rt_locked(sc, t)
 }
 
-unsafe fn is_depth_sampled_by_shaders(
+unsafe fn sync_pool_textures_and_detect_depth_sample_locked(
+    sc: &mut OvkSubmitCtx,
     st: &OvkReplayState,
     shaders: &[Option<*const CachedShader>],
     depth_target: *const OunceTexture,
 ) -> bool {
-    if depth_target.is_null() {
-        return false;
-    }
+    let mut depth_sampled = false;
     for cs_opt in shaders.iter().flatten() {
         let cs = &**cs_opt;
         let Some(ns) = map_nvn_stage_slot(cs.stage as i32) else {
@@ -287,16 +353,35 @@ unsafe fn is_depth_sampled_by_shaders(
         };
         for (bidx, b) in cs.bindings.iter().take(MAX_SHADER_BINDINGS).enumerate() {
             let is_tb = cs.binding_is_texel_buf.get(bidx).copied().unwrap_or(false);
-            if is_tb || !matches!(b.kind, 2 | 4) || b.nvn_slot < 0 {
+            if is_tb || !matches!(b.kind, 2 | 4 | 5) || b.nvn_slot < 0 {
                 continue;
             }
-            let stex = bound_texture(st, ns, b, false, None, None);
-            if !stex.is_null() && core::ptr::eq(stex, depth_target) {
-                return true;
+            let stex = bound_texture(st, ns, b, b.kind == 5, None, None);
+            if stex.is_null() {
+                continue;
+            }
+            if !depth_target.is_null() && core::ptr::eq(stex, depth_target) {
+                if matches!(b.kind, 2 | 4) {
+                    depth_sampled = true;
+                }
+                continue;
+            }
+            if is_active_color_rt_locked(sc, stex) {
+                continue;
+            }
+            crate::ovk_vk::cpu_linear::mark_if_cpu_changed_locked(stex, crate::ovk_vk::present::present_count());
+            if let Some(target_lay) =
+                tex_sync_target_layout((*stex).content_dirty, (*stex).vk_created, (*stex).vk_layout, b.kind)
+            {
+                end_rp_locked(sc);
+                upload_from_pool_locked(sc, stex);
+                if ensure_texture_locked(stex) && (*stex).vk_layout != target_lay {
+                    cmd_transition_tex(sc.cmd, stex, target_lay);
+                }
             }
         }
     }
-    false
+    depth_sampled
 }
 
 /// Writes a log line for the first passes that have more than one layer. The shim lock is held.
@@ -362,6 +447,24 @@ unsafe fn note_one_layer_pass_locked(
 }
 
 pub(crate) unsafe fn ensure_rp_active_locked(sc: &mut OvkSubmitCtx, st: &OvkReplayState, depth_sampled: bool) -> bool {
+    ensure_pass_locked(sc, st, depth_sampled, &mut None)
+}
+
+/// The load operation covers the entire render area, unlike a scissored clear. Only
+/// fold a full depth-only clear; stencil and colour attachments keep their load ops.
+fn full_depth_clear(st: &OvkReplayState, w: u32, h: u32) -> bool {
+    st.num_colors == 0
+        && (!st.has_scissor || (st.sc_x == 0 && st.sc_y == 0 && st.sc_w == w as i32 && st.sc_h == h as i32))
+}
+
+/// Consume `pending_depth` only when the new pass itself performs the clear. In an
+/// existing pass the caller must still record the clear at its original position.
+pub(crate) unsafe fn ensure_pass_locked(
+    sc: &mut OvkSubmitCtx,
+    st: &OvkReplayState,
+    depth_sampled: bool,
+    pending_depth: &mut Option<f32>,
+) -> bool {
     if sc.rp_active {
         if depth_sampled && sc.cur_depth_layout != VK_IMAGE_LAYOUT_GENERAL {
             end_rp_locked(sc);
@@ -513,6 +616,8 @@ pub(crate) unsafe fn ensure_rp_active_locked(sc: &mut OvkSubmitCtx, st: &OvkRepl
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
     };
 
+    let mut clear_value = VkClearValue::default();
+    let clear = pending_depth.filter(|_| has_depth && !has_stencil && full_depth_clear(st, min_w, min_h));
     let mut rp_key = OvkRpKey {
         color_fmts: col_fmts,
         color_load: [VK_ATTACHMENT_LOAD_OP_LOAD; OVK_MAX_COLOR_TARGETS],
@@ -526,6 +631,10 @@ pub(crate) unsafe fn ensure_rp_active_locked(sc: &mut OvkSubmitCtx, st: &OvkRepl
         depth_layout: dlay,
     };
     rp_key.color_layers[0] = rt_layers;
+    if let Some(depth) = clear {
+        rp_key.depth_load = crate::vk_ffi::VK_ATTACHMENT_LOAD_OP_CLEAR;
+        clear_value.depthStencil.depth = depth;
+    }
     let rp = get_or_create_render_pass_locked(&rp_key);
     if rp == VK_NULL_HANDLE {
         return false;
@@ -553,10 +662,13 @@ pub(crate) unsafe fn ensure_rp_active_locked(sc: &mut OvkSubmitCtx, st: &OvkRepl
         renderPass: rp,
         framebuffer: fb,
         renderArea: VkRect2D { offset: VkOffset2D { x: 0, y: 0 }, extent: VkExtent2D { width: min_w, height: min_h } },
-        clearValueCount: 0,
-        pClearValues: null::<VkClearValue>(),
+        clearValueCount: u32::from(clear.is_some()),
+        pClearValues: if clear.is_some() { &clear_value } else { null() },
     };
     vkCmdBeginRenderPass(sc.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    if clear.is_some() {
+        *pending_depth = None;
+    }
 
     sc.rp_active = true;
     sc.cur_rp = rp;
@@ -630,43 +742,6 @@ unsafe fn shader_written_vertex_buffer(sc: &OvkSubmitCtx, addr: u64, size: u64) 
     Some(((*pool).vk_buf, poff as u64))
 }
 
-unsafe fn sync_pool_textures_for_draw_locked(
-    sc: &mut OvkSubmitCtx,
-    st: &OvkReplayState,
-    shaders: &[Option<*const CachedShader>],
-    depth_target: *const OunceTexture,
-) {
-    for cs_opt in shaders.iter().flatten() {
-        let cs = &**cs_opt;
-        let Some(ns) = map_nvn_stage_slot(cs.stage as i32) else {
-            continue;
-        };
-        for (bidx, b) in cs.bindings.iter().take(MAX_SHADER_BINDINGS).enumerate() {
-            let is_tb = cs.binding_is_texel_buf.get(bidx).copied().unwrap_or(false);
-            if is_tb || !matches!(b.kind, 2 | 4 | 5) || b.nvn_slot < 0 {
-                continue;
-            }
-            let stex = bound_texture(st, ns, b, b.kind == 5, None, None);
-            if stex.is_null()
-                || is_active_color_rt_locked(sc, stex)
-                || (!depth_target.is_null() && core::ptr::eq(stex, depth_target))
-            {
-                continue;
-            }
-            crate::ovk_vk::cpu_linear::mark_if_cpu_changed_locked(stex, crate::ovk_vk::present::present_count());
-            if let Some(target_lay) =
-                tex_sync_target_layout((*stex).content_dirty, (*stex).vk_created, (*stex).vk_layout, b.kind)
-            {
-                end_rp_locked(sc);
-                upload_from_pool_locked(sc, stex);
-                if ensure_texture_locked(stex) && (*stex).vk_layout != target_lay {
-                    cmd_transition_tex(sc.cmd, stex, target_lay);
-                }
-            }
-        }
-    }
-}
-
 #[inline]
 pub(crate) fn choose_storage_image_descriptor_view(
     stex: &OunceTexture,
@@ -709,9 +784,9 @@ unsafe fn bind_shader_descriptor_set_locked(
     pipe_layout: VkPipelineLayout,
     set_idx: u32,
     bind_point: u32,
-) -> (u32, u32) {
+) -> Option<(u32, u32)> {
     if cs.is_null() || pipe_layout == VK_NULL_HANDLE {
-        return (0, 0);
+        return Some((0, 0));
     }
     let cs_ref = &*cs;
     let (
@@ -725,7 +800,22 @@ unsafe fn bind_shader_descriptor_set_locked(
         dummy_storage_view,
         dummy_texel_view,
         min_ssbo_align,
-    ) = {
+        has_r2,
+    ) = if !sc.dev.is_null() {
+        (
+            sc.dev,
+            sc.desc_pool,
+            sc.empty_dsl,
+            sc.dummy_buf,
+            sc.support_buf,
+            sc.dummy_view,
+            sc.dummy_sampler,
+            sc.dummy_storage_view,
+            sc.dummy_texel_view,
+            sc.min_ssbo_align,
+            sc.has_robust_buffer_access2,
+        )
+    } else {
         let vk = OVK_VK.lock();
         (
             vk.dev,
@@ -738,10 +828,11 @@ unsafe fn bind_shader_descriptor_set_locked(
             vk.dummy_storage_view,
             vk.dummy_texel_view,
             vk.phys_props.limits.minStorageBufferOffsetAlignment.max(16),
+            vk.has_robust_buffer_access2,
         )
     };
     if cs_ref.bindings.is_empty() || cs_ref.dsl == VK_NULL_HANDLE || cs_ref.dsl == empty_dsl {
-        return (0, 0);
+        return Some((0, 0));
     }
 
     let dsai = VkDescriptorSetAllocateInfo {
@@ -754,17 +845,8 @@ unsafe fn bind_shader_descriptor_set_locked(
     let mut dset: VkDescriptorSet = VK_NULL_HANDLE;
     if vkAllocateDescriptorSets(dev, &dsai, &mut dset) != VK_SUCCESS {
         flush_work_cmd_locked(sc, true);
-        let desc_pool2 = OVK_VK.lock().slots[sc.slot].desc_pool;
-        let dsai2 = VkDescriptorSetAllocateInfo {
-            sType: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            pNext: null(),
-            descriptorPool: desc_pool2,
-            descriptorSetCount: 1,
-            pSetLayouts: &cs_ref.dsl,
-        };
-        if vkAllocateDescriptorSets(dev, &dsai2, &mut dset) != VK_SUCCESS {
-            return (0, 0);
-        }
+        // The new command buffer has neither the pipeline nor the previous stages' sets.
+        return None;
     }
 
     let _cap = cs_ref.bindings.len().min(MAX_SHADER_BINDINGS);
@@ -776,10 +858,9 @@ unsafe fn bind_shader_descriptor_set_locked(
     let mut dummy_buf_hits = 0u32;
     let mut dummy_tex_hits = 0u32;
 
-    let Some(ns) = map_nvn_stage_slot(cs_ref.stage as i32) else {
-        return (0, 0);
-    };
-    let up_buf = upload_buf_handle();
+    let ns = map_nvn_stage_slot(cs_ref.stage as i32)?;
+    let initial_flushes = sc.flush_count;
+    let up_buf = if sc.upload_buf != VK_NULL_HANDLE { sc.upload_buf } else { upload_buf_handle() };
 
     for (bidx, b) in cs_ref.bindings.iter().take(MAX_SHADER_BINDINGS).enumerate() {
         let is_tb = cs_ref.binding_is_texel_buf.get(bidx).copied().unwrap_or(false);
@@ -820,6 +901,11 @@ unsafe fn bind_shader_descriptor_set_locked(
                     binfos[n_writes].range =
                         crate::ovk_vk::uniform_space::range(c1.len(), declared, off, OVK_UPLOAD_CAP);
                 }
+            } else if b.kind == 0 && b.nvn_slot == 0 && cs_ref.stage as u8 == STAGE_COMPUTE {
+                let driver = compute_driver_constants(&st.ssbo_addr[ns], &st.ssbo_size[ns]);
+                let bytes = core::mem::size_of_val(&driver);
+                let off = alloc_upload_sc_locked(Some(sc), bytes, bytes, driver.as_ptr().cast())?;
+                binfos[n_writes] = VkDescriptorBufferInfo { buffer: up_buf, offset: off as u64, range: bytes as u64 };
             } else if b.kind == 0 && b.nvn_slot < 0 && b.binding == 0 && support_buf != VK_NULL_HANDLE {
                 binfos[n_writes].buffer = support_buf;
                 binfos[n_writes].offset = 0;
@@ -992,7 +1078,7 @@ unsafe fn bind_shader_descriptor_set_locked(
                         } else {
                             (
                                 crate::ovk_vk::upload_stats::Source::Ubo,
-                                crate::ovk_vk::uniform_space::reserve(usz, b.size_bytes as usize),
+                                crate::ovk_vk::uniform_space::reserve_for(usz, b.size_bytes as usize, has_r2),
                                 256,
                             )
                         };
@@ -1002,7 +1088,13 @@ unsafe fn bind_shader_descriptor_set_locked(
                             binfos[n_writes].range = if b.kind == 1 {
                                 align_u32(usz.max(min_sz) as u32, 256) as u64
                             } else {
-                                crate::ovk_vk::uniform_space::range(usz, b.size_bytes as usize, off, OVK_UPLOAD_CAP)
+                                crate::ovk_vk::uniform_space::range_for(
+                                    usz,
+                                    b.size_bytes as usize,
+                                    off,
+                                    OVK_UPLOAD_CAP,
+                                    has_r2,
+                                )
                             };
                             if crate::ovk_vk::cmd_capture::watch_active() {
                                 let mut avail = 0usize;
@@ -1145,8 +1237,18 @@ unsafe fn bind_shader_descriptor_set_locked(
                 if b.kind != 3 {
                     // Why the binding keeps the stand-in view, for the trace below.
                     let mut why = "no texture is bound to the slot";
-                    if tex_slot_is_bound(st, ns, b) {
-                        stex = bound_texture(st, ns, b, false, Some(&mut slot_idx), Some(&mut smp));
+                    let mut has_slot_view = false;
+                    let mut cached_slot_view = VK_NULL_HANDLE;
+                    if let Some((handle, has_sampler)) = sampled_handle(st, ns, b) {
+                        let (tex, sidx, hv, sv, rsmp) =
+                            resolve_sampled_tex_single_lock(handle, has_sampler, dummy_sampler);
+                        stex = tex;
+                        slot_idx = sidx;
+                        has_slot_view = hv;
+                        cached_slot_view = sv;
+                        if has_sampler {
+                            smp = rsmp;
+                        }
                         why = "the handle of the slot gives no texture";
                     }
                     if !stex.is_null() {
@@ -1168,10 +1270,20 @@ unsafe fn bind_shader_descriptor_set_locked(
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL | VK_IMAGE_LAYOUT_GENERAL
                         )
                     {
-                        let (sv, _) = if let Some(idx) = slot_idx {
-                            get_slot_view_locked(idx)
+                        let sv = if (*stex).vk_created {
+                            if !has_slot_view {
+                                (*stex).vk_sample_view
+                            } else if cached_slot_view != VK_NULL_HANDLE {
+                                cached_slot_view
+                            } else if let Some(idx) = slot_idx {
+                                get_slot_view_locked(idx).0
+                            } else {
+                                (*stex).vk_sample_view
+                            }
+                        } else if let Some(idx) = slot_idx {
+                            get_slot_view_locked(idx).0
                         } else {
-                            ((*stex).vk_sample_view, (*stex).vk_storage_ok)
+                            (*stex).vk_sample_view
                         };
                         if sv != VK_NULL_HANDLE {
                             why = "";
@@ -1222,19 +1334,11 @@ unsafe fn bind_shader_descriptor_set_locked(
                     if ts < OVK_MAX_SEP_SAMP && st.sep_samp_bound[ns][ts] {
                         smp = resolve_sep_samp_handle(st.sep_samp_handle[ns][ts]);
                     } else if ts < OVK_MAX_TEX_BINDS && st.tex_bound[ns][ts] {
-                        let _ = resolve_tex_handle(st.tex_handle[ns][ts], None, Some(&mut smp));
-                    }
-                } else if let Some(i) = b.sep_sampler_index() {
-                    // The record names a separate sampler; without one, `smp` is the sampler that is bound
-                    // together with the texture, or the default one.
-                    if st.sep_samp_bound[ns][i] {
-                        smp = resolve_sep_samp_handle(st.sep_samp_handle[ns][i]);
+                        smp = resolve_sep_samp_handle(st.tex_handle[ns][ts] >> 32);
                     }
                 }
-                if b.kind != 2 {
-                    if smp != VK_NULL_HANDLE {
-                        iinfos[n_writes].sampler = smp;
-                    }
+                if b.kind != 2 && smp != VK_NULL_HANDLE {
+                    iinfos[n_writes].sampler = smp;
                 }
             }
             if b.kind != 3 && iinfos[n_writes].imageView == dummy_view {
@@ -1245,13 +1349,16 @@ unsafe fn bind_shader_descriptor_set_locked(
         }
     }
 
+    if sc.flush_count != initial_flushes {
+        return None;
+    }
     if n_writes > 0 {
         set_ovk_abort_ctx_fmt(format_args!("vkUpdateDescriptorSets n={} bp={} set={}", n_writes, bind_point, set_idx));
         vkUpdateDescriptorSets(dev, n_writes as u32, writes.as_ptr(), 0, null());
         clear_ovk_abort_ctx();
         vkCmdBindDescriptorSets(sc.cmd, bind_point, pipe_layout, set_idx, 1, &dset, 0, null());
     }
-    (dummy_buf_hits, dummy_tex_hits)
+    Some((dummy_buf_hits, dummy_tex_hits))
 }
 
 /// The device's window origin, as the game set it.
@@ -1292,6 +1399,13 @@ pub(crate) unsafe fn current_scissor_rect(st: &OvkReplayState, w: u32, h: u32, c
     VkRect2D { offset: VkOffset2D { x: r.x, y: r.y }, extent: VkExtent2D { width: r.width, height: r.height } }
 }
 
+/// A flush during binding discards the command buffer state. Restart only an unfinished
+/// command, once: a command larger than an entire upload slot cannot succeed by retrying.
+fn record_with_flush_retry(sc: &mut OvkSubmitCtx, mut record: impl FnMut(&mut OvkSubmitCtx) -> bool) -> bool {
+    let initial = sc.flush_count;
+    record(sc) || (sc.flush_count != initial && record(sc))
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn bind_and_draw_one_locked(
     sc: &mut OvkSubmitCtx,
@@ -1320,10 +1434,21 @@ unsafe fn bind_and_draw_one_locked(
         return false;
     }
 
-    vkCmdBindPipeline(sc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    if sc.cur_pipe != pipe {
+        vkCmdBindPipeline(sc.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        sc.cur_pipe = pipe;
+        sc.cur_pipe_layout = pipe_layout;
+    }
 
-    let (origin_mode, flip_y) = (device_origin(), OVK_VK.lock().cfg.pack.flip_y);
-    let rows = target_console_rows(sc);
+    let (origin_mode, flip_y, dummy_buf) = if !sc.dev.is_null() {
+        let om = if sc.window_origin_mode == 1 { WindowOriginMode::UpperLeft } else { WindowOriginMode::LowerLeft };
+        (om, sc.flip_y, sc.dummy_buf)
+    } else {
+        let vk = OVK_VK.lock();
+        let om = if vk.window_origin_mode == 1 { WindowOriginMode::UpperLeft } else { WindowOriginMode::LowerLeft };
+        (om, vk.cfg.pack.flip_y, vk.dummy_buf)
+    };
+    let rows = console_rows(origin_mode, bound_targets_have_window(sc));
     let k_vp = compute_viewport(&ViewportInput {
         has_vp: st.has_vp,
         vp_x: st.vp_x,
@@ -1342,34 +1467,120 @@ unsafe fn bind_and_draw_one_locked(
         swizzle: st.vp_swizzle,
         console_rows: rows,
     });
-    let vp = VkViewport {
-        x: k_vp.x,
-        y: k_vp.y,
-        width: k_vp.width,
-        height: k_vp.height,
-        minDepth: k_vp.min_depth,
-        maxDepth: k_vp.max_depth,
-    };
-    vkCmdSetViewport(sc.cmd, 0, 1, &vp);
-    let rect = current_scissor_rect(st, sc.cur_rt_w, sc.cur_rt_h, rows);
-    vkCmdSetScissor(sc.cmd, 0, 1, &rect);
-    vkCmdSetBlendConstants(sc.cmd, st.blend_color.as_ptr());
-    vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_val_mask[0]);
-    vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_val_mask[1]);
-    vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_write_mask[0]);
-    vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_write_mask[1]);
-    vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_ref[0] as u32);
-    vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_ref[1] as u32);
-
-    let (db0, dt0) =
-        bind_shader_descriptor_set_locked(sc, st, prog_vs, vs_idx, vs, pipe_layout, 0, VK_PIPELINE_BIND_POINT_GRAPHICS);
-    let (db1, dt1) =
-        bind_shader_descriptor_set_locked(sc, st, prog_fs, fs_idx, fs, pipe_layout, 1, VK_PIPELINE_BIND_POINT_GRAPHICS);
-    let (db2, dt2) = if !gs.is_null() {
-        bind_shader_descriptor_set_locked(sc, st, prog_gs, gs_idx, gs, pipe_layout, 2, VK_PIPELINE_BIND_POINT_GRAPHICS)
+    let vp_bits = [
+        k_vp.x.to_bits(),
+        k_vp.y.to_bits(),
+        k_vp.width.to_bits(),
+        k_vp.height.to_bits(),
+        k_vp.min_depth.to_bits(),
+        k_vp.max_depth.to_bits(),
+    ];
+    if !sc.dyn_vp_set || sc.cur_vp != vp_bits {
+        let vp = VkViewport {
+            x: k_vp.x,
+            y: k_vp.y,
+            width: k_vp.width,
+            height: k_vp.height,
+            minDepth: k_vp.min_depth,
+            maxDepth: k_vp.max_depth,
+        };
+        vkCmdSetViewport(sc.cmd, 0, 1, &vp);
+        sc.dyn_vp_set = true;
+        sc.cur_vp = vp_bits;
+    }
+    let sc_origin = scissor_origin(origin_mode, rows);
+    let sr = compute_scissor(
+        st.has_scissor,
+        st.sc_x,
+        st.sc_y,
+        st.sc_w,
+        st.sc_h,
+        sc.cur_rt_w,
+        sc.cur_rt_h,
+        1.0,
+        1.0,
+        sc_origin,
+    );
+    let sc_vals = [sr.x, sr.y, sr.width as i32, sr.height as i32];
+    if !sc.dyn_sc_set || sc.cur_sc != sc_vals {
+        let rect = VkRect2D {
+            offset: VkOffset2D { x: sr.x, y: sr.y },
+            extent: VkExtent2D { width: sr.width, height: sr.height },
+        };
+        vkCmdSetScissor(sc.cmd, 0, 1, &rect);
+        sc.dyn_sc_set = true;
+        sc.cur_sc = sc_vals;
+    }
+    let bc_bits = [
+        st.blend_color[0].to_bits(),
+        st.blend_color[1].to_bits(),
+        st.blend_color[2].to_bits(),
+        st.blend_color[3].to_bits(),
+    ];
+    if !sc.dyn_blend_set || sc.cur_blend_const != bc_bits {
+        vkCmdSetBlendConstants(sc.cmd, st.blend_color.as_ptr());
+        sc.dyn_blend_set = true;
+        sc.cur_blend_const = bc_bits;
+    }
+    if !sc.dyn_stencil_set {
+        vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_val_mask[0]);
+        vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_val_mask[1]);
+        vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_write_mask[0]);
+        vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_write_mask[1]);
+        vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_ref[0] as u32);
+        vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_ref[1] as u32);
+        sc.cur_stencil_val_mask = st.stencil_val_mask;
+        sc.cur_stencil_write_mask = st.stencil_write_mask;
+        sc.cur_stencil_ref = st.stencil_ref;
+        sc.dyn_stencil_set = true;
     } else {
-        (0, 0)
-    };
+        if sc.cur_stencil_val_mask != st.stencil_val_mask {
+            if sc.cur_stencil_val_mask[0] != st.stencil_val_mask[0] {
+                vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_val_mask[0]);
+            }
+            if sc.cur_stencil_val_mask[1] != st.stencil_val_mask[1] {
+                vkCmdSetStencilCompareMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_val_mask[1]);
+            }
+            sc.cur_stencil_val_mask = st.stencil_val_mask;
+        }
+        if sc.cur_stencil_write_mask != st.stencil_write_mask {
+            if sc.cur_stencil_write_mask[0] != st.stencil_write_mask[0] {
+                vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_write_mask[0]);
+            }
+            if sc.cur_stencil_write_mask[1] != st.stencil_write_mask[1] {
+                vkCmdSetStencilWriteMask(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_write_mask[1]);
+            }
+            sc.cur_stencil_write_mask = st.stencil_write_mask;
+        }
+        if sc.cur_stencil_ref != st.stencil_ref {
+            if sc.cur_stencil_ref[0] != st.stencil_ref[0] {
+                vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_FRONT_BIT, st.stencil_ref[0] as u32);
+            }
+            if sc.cur_stencil_ref[1] != st.stencil_ref[1] {
+                vkCmdSetStencilReference(sc.cmd, VK_STENCIL_FACE_BACK_BIT, st.stencil_ref[1] as u32);
+            }
+            sc.cur_stencil_ref = st.stencil_ref;
+        }
+    }
+
+    let mut dummy_buffers = 0;
+    let mut dummy_textures = 0;
+    for (set, prog, idx, shader) in [(0, prog_vs, vs_idx, vs), (1, prog_fs, fs_idx, fs), (2, prog_gs, gs_idx, gs)] {
+        let Some((db, dt)) = bind_shader_descriptor_set_locked(
+            sc,
+            st,
+            prog,
+            idx,
+            shader,
+            pipe_layout,
+            set,
+            VK_PIPELINE_BIND_POINT_GRAPHICS,
+        ) else {
+            return false;
+        };
+        dummy_buffers += db;
+        dummy_textures += dt;
+    }
     if crate::ovk_vk::hang_batch::enabled() {
         for (i, &c) in sc.cur_rt_colors.iter().take(sc.cur_num_colors).enumerate() {
             crate::ovk_vk::hang_batch::note_detail(format_args!(
@@ -1411,8 +1622,8 @@ unsafe fn bind_and_draw_one_locked(
             c0_fmt,
             sc.cur_has_depth,
             sc.cur_depth_layout,
-            db0 + db1 + db2,
-            dt0 + dt1 + dt2,
+            dummy_buffers,
+            dummy_textures,
         );
     }
     if !sc.rp_active {
@@ -1429,8 +1640,7 @@ unsafe fn bind_and_draw_one_locked(
             stream_used_mask |= 1u32 << s;
         }
     }
-    let dummy_buf = OVK_VK.lock().dummy_buf;
-    let up_buf = upload_buf_handle();
+    let up_buf = if sc.upload_buf != VK_NULL_HANDLE { sc.upload_buf } else { upload_buf_handle() };
     for s in 0..n_str {
         if (stream_used_mask & (1u32 << s)) == 0 {
             continue;
@@ -1442,13 +1652,11 @@ unsafe fn bind_and_draw_one_locked(
                 vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
                 continue;
             }
-            if let Some((buf, off, _)) =
-                try_bind_persistent_buf_locked(sc, st.vb_addr[s], st.vb_size[s] as usize, 1)
-            {
+            if let Some((buf, off, _)) = try_bind_persistent_buf_locked(sc, st.vb_addr[s], st.vb_size[s] as usize, 1) {
                 vkCmdBindVertexBuffers(sc.cmd, s as u32, 1, &buf, &off);
                 continue;
             }
-            {
+            if GPU_WRITTEN_SSBOS_LEN.load(Ordering::Relaxed) > 0 {
                 let (a, n) = (st.vb_addr[s], st.vb_size[s].max(1));
                 let vk = OVK_VK.lock();
                 if vk.gpu_written_ssbos.iter().any(|r| r.overlaps_live(a, n)) {
@@ -1546,40 +1754,46 @@ unsafe fn bind_and_draw_one_locked(
     } else if !is_indexed {
         vkCmdDraw(sc.cmd, count as u32, inst_cnt, first_or_idxtype as u32, first_inst);
     } else {
-        let mut avail = 0usize;
-        let src = ovk_cpu_ptr_range(index_addr, &mut avail);
         let elem_sz = match first_or_idxtype {
             0 => 1usize,
             2 => 4usize,
             _ => 2usize,
         };
-        if src.is_null() || avail < (count as usize) * elem_sz {
-            return false;
-        }
-        if elem_sz == 1 {
-            let Some(out_off) =
-                crate::ovk_vk::upload_stats::with_source(crate::ovk_vk::upload_stats::Source::ByteIndex, 0, 0, || {
-                    alloc_upload_sc_locked(Some(sc), (count as usize) * 2, 256, null())
-                })
-            else {
-                return false;
-            };
-            if !sc.rp_active {
-                return false;
-            }
-            let up_base = upload_ptr_base();
-            if !up_base.is_null() {
-                let dst = up_base.add(out_off) as *mut u16;
-                for k in 0..(count as usize) {
-                    *dst.add(k) = *src.add(k) as u16;
-                }
-            }
-            vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, VK_INDEX_TYPE_UINT16);
+        let idx_bytes = (count as usize) * elem_sz;
+        let idx_type = if elem_sz == 4 { VK_INDEX_TYPE_UINT32 } else { VK_INDEX_TYPE_UINT16 };
+        let persistent = if elem_sz >= 2 {
+            try_bind_persistent_buf_locked(sc, index_addr, idx_bytes, elem_sz).filter(|&(_, _, len)| len >= idx_bytes)
         } else {
-            let idx_bytes = (count as usize) * elem_sz;
-            let idx_type = if elem_sz == 4 { VK_INDEX_TYPE_UINT32 } else { VK_INDEX_TYPE_UINT16 };
-            if let Some((buf, off, _)) = try_bind_persistent_buf_locked(sc, index_addr, idx_bytes, elem_sz) {
-                vkCmdBindIndexBuffer(sc.cmd, buf, off, idx_type);
+            None
+        };
+        if let Some((buf, off, _)) = persistent {
+            vkCmdBindIndexBuffer(sc.cmd, buf, off, idx_type);
+        } else {
+            let mut avail = 0usize;
+            let src = ovk_cpu_ptr_range(index_addr, &mut avail);
+            if src.is_null() || avail < idx_bytes {
+                return false;
+            }
+            if elem_sz == 1 {
+                let Some(out_off) = crate::ovk_vk::upload_stats::with_source(
+                    crate::ovk_vk::upload_stats::Source::ByteIndex,
+                    0,
+                    0,
+                    || alloc_upload_sc_locked(Some(sc), (count as usize) * 2, 256, null()),
+                ) else {
+                    return false;
+                };
+                if !sc.rp_active {
+                    return false;
+                }
+                let up_base = upload_ptr_base();
+                if !up_base.is_null() {
+                    let dst = up_base.add(out_off) as *mut u16;
+                    for k in 0..(count as usize) {
+                        *dst.add(k) = *src.add(k) as u16;
+                    }
+                }
+                vkCmdBindIndexBuffer(sc.cmd, up_buf, out_off as u64, VK_INDEX_TYPE_UINT16);
             } else {
                 let Some(out_off) = upload_slice_cached_locked(
                     Some(sc),
@@ -1639,8 +1853,7 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
         note_stage_missing(st.prog_vs, STAGE_VERTEX, GapEvent::Dropped);
         return;
     };
-    let (prog_fs, fs_idx, fs): (*mut OunceProgram, usize, *const CachedShader) = match find_prog_stage(st.prog_fs, 1)
-    {
+    let (prog_fs, fs_idx, fs): (*mut OunceProgram, usize, *const CachedShader) = match find_prog_stage(st.prog_fs, 1) {
         Some((p, i, s)) => (p, i, s),
         // The program has no fragment stage (a depth-only pass): draw with depth and stencil only.
         None if !prog_declares_stage(st.prog_fs, 1) => {
@@ -1674,10 +1887,15 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
         crate::ovk_vk::upload_stats::STATS.ring_flush();
         flush_work_cmd_locked(sc, false);
     }
-    let dt_ptr = ovk_find_texture(st.depth as usize as *const c_void);
+    let dt_ptr = if st.depth == 0 {
+        null_mut()
+    } else if sc.rp_active && !sc.cur_rt_depth.is_null() && (*sc.cur_rt_depth).key_obj == st.depth {
+        sc.cur_rt_depth
+    } else {
+        ovk_find_texture(st.depth as usize as *const c_void)
+    };
     let shaders_arr = [Some(vs), (!fs.is_null()).then_some(fs), gs_info.map(|g| g.2)];
-    let depth_sampled = is_depth_sampled_by_shaders(st, &shaders_arr, dt_ptr);
-    sync_pool_textures_for_draw_locked(sc, st, &shaders_arr, if depth_sampled { dt_ptr } else { null() });
+    let depth_sampled = sync_pool_textures_and_detect_depth_sample_locked(sc, st, &shaders_arr, dt_ptr);
 
     let ct0 = if st.num_colors > 0 && st.depth == 0 {
         ovk_find_texture(st.colors[0] as usize as *const c_void)
@@ -1762,39 +1980,44 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
                                 clearValueCount: 0,
                                 pClearValues: null::<VkClearValue>(),
                             };
-                            vkCmdBeginRenderPass(sc.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-                            sc.rp_active = true;
-                            sc.cur_rp = rp;
-                            sc.cur_fb = fb;
-                            sc.cur_rt_w = w;
-                            sc.cur_rt_h = h;
-                            sc.cur_rt_layers = 1;
-                            sc.cur_num_colors = 1;
-                            sc.cur_rt_colors[0] = ct0;
-                            sc.cur_rt_depth = null_mut();
-                            let _ = bind_and_draw_one_locked(
-                                sc,
-                                st,
-                                prog_vs,
-                                vs_idx,
-                                vs,
-                                prog_fs,
-                                fs_idx,
-                                fs,
-                                null_mut(),
-                                0,
-                                null(),
-                                pipe,
-                                pl,
-                                is_indexed,
-                                mode,
-                                first_or_idxtype,
-                                count,
-                                index_addr,
-                                base_vertex,
-                                pass.first_instance,
-                                pass.instance_count,
-                            );
+                            record_with_flush_retry(sc, |sc| {
+                                if sc.cmd.is_null() {
+                                    return false;
+                                }
+                                vkCmdBeginRenderPass(sc.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+                                sc.rp_active = true;
+                                sc.cur_rp = rp;
+                                sc.cur_fb = fb;
+                                sc.cur_rt_w = w;
+                                sc.cur_rt_h = h;
+                                sc.cur_rt_layers = 1;
+                                sc.cur_num_colors = 1;
+                                sc.cur_rt_colors[0] = ct0;
+                                sc.cur_rt_depth = null_mut();
+                                bind_and_draw_one_locked(
+                                    sc,
+                                    st,
+                                    prog_vs,
+                                    vs_idx,
+                                    vs,
+                                    prog_fs,
+                                    fs_idx,
+                                    fs,
+                                    null_mut(),
+                                    0,
+                                    null(),
+                                    pipe,
+                                    pl,
+                                    is_indexed,
+                                    mode,
+                                    first_or_idxtype,
+                                    count,
+                                    index_addr,
+                                    base_vertex,
+                                    pass.first_instance,
+                                    pass.instance_count,
+                                )
+                            });
                             end_rp_locked(sc);
                         }
                         (*ct0).content_dirty = false;
@@ -1806,39 +2029,60 @@ pub(crate) unsafe fn draw_arrays_or_elements_locked(
         }
     }
 
-    if !ensure_rp_active_locked(sc, st, depth_sampled) {
-        note_rp_drop();
-        return;
+    record_with_flush_retry(sc, |sc| {
+        if !ensure_rp_active_locked(sc, st, depth_sampled) {
+            note_rp_drop();
+            return false;
+        }
+        let rows = target_console_rows(sc);
+        let Some((pipe, pipe_layout)) =
+            get_or_create_gfx_pipe_locked(vs, fs, gs, sc.cur_rp, st, mode, sc.cur_num_colors, rows)
+        else {
+            return false;
+        };
+        bind_and_draw_one_locked(
+            sc,
+            st,
+            prog_vs,
+            vs_idx,
+            vs,
+            prog_fs,
+            fs_idx,
+            fs,
+            prog_gs,
+            gs_idx,
+            gs,
+            pipe,
+            pipe_layout,
+            is_indexed,
+            mode,
+            first_or_idxtype,
+            count,
+            index_addr,
+            base_vertex,
+            base_inst.max(0) as u32,
+            inst_count as u32,
+        )
+    });
+}
+
+// NVN compute C0 holds 16-byte storage descriptors at byte 0x310. Translated
+// indirect reads still compare guest addresses against these bounds, even
+// though the actual load uses a Vulkan storage buffer. Graphics C0 differs.
+const COMPUTE_SSBO_BASE: usize = 0x310 / 16;
+
+fn compute_driver_constants(
+    addr: &[u64; OVK_MAX_SSBOS],
+    size: &[u64; OVK_MAX_SSBOS],
+) -> [[u32; 4]; COMPUTE_SSBO_BASE + OVK_MAX_SSBOS] {
+    let mut table = [[0; 4]; COMPUTE_SSBO_BASE + OVK_MAX_SSBOS];
+    for i in 0..OVK_MAX_SSBOS {
+        if addr[i] != 0 && size[i] != 0 {
+            table[COMPUTE_SSBO_BASE + i] =
+                [addr[i] as u32, (addr[i] >> 32) as u32, size[i].min(u32::MAX as u64) as u32, 0];
+        }
     }
-    let rows = target_console_rows(sc);
-    let Some((pipe, pipe_layout)) =
-        get_or_create_gfx_pipe_locked(vs, fs, gs, sc.cur_rp, st, mode, sc.cur_num_colors, rows)
-    else {
-        return;
-    };
-    let _ = bind_and_draw_one_locked(
-        sc,
-        st,
-        prog_vs,
-        vs_idx,
-        vs,
-        prog_fs,
-        fs_idx,
-        fs,
-        prog_gs,
-        gs_idx,
-        gs,
-        pipe,
-        pipe_layout,
-        is_indexed,
-        mode,
-        first_or_idxtype,
-        count,
-        index_addr,
-        base_vertex,
-        base_inst.max(0) as u32,
-        inst_count as u32,
-    );
+    table
 }
 
 pub(crate) unsafe fn dispatch_compute_locked(sc: &mut OvkSubmitCtx, st: &OvkReplayState, gx: u32, gy: u32, gz: u32) {
@@ -1910,11 +2154,22 @@ pub(crate) unsafe fn dispatch_compute_locked(sc: &mut OvkSubmitCtx, st: &OvkRepl
     let Some((cp, pl)) = get_or_create_compute_pipe_locked(cs) else {
         return;
     };
-    vkCmdBindPipeline(sc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
-    let (cdb, cdt) =
-        bind_shader_descriptor_set_locked(sc, st, prog_cs, cs_idx, cs, pl, 0, VK_PIPELINE_BIND_POINT_COMPUTE);
-    if crate::ovk_vk::diag_frame::is_capturing() {
-        crate::ovk_vk::diag_frame::record_dispatch(cs_ref.hash, gx, gy, gz, cdb, cdt);
+    if !record_with_flush_retry(sc, |sc| {
+        if sc.cmd.is_null() {
+            return false;
+        }
+        vkCmdBindPipeline(sc.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+        let Some((cdb, cdt)) =
+            bind_shader_descriptor_set_locked(sc, st, prog_cs, cs_idx, cs, pl, 0, VK_PIPELINE_BIND_POINT_COMPUTE)
+        else {
+            return false;
+        };
+        if crate::ovk_vk::diag_frame::is_capturing() {
+            crate::ovk_vk::diag_frame::record_dispatch(cs_ref.hash, gx, gy, gz, cdb, cdt);
+        }
+        true
+    }) {
+        return;
     }
     set_ovk_abort_ctx_fmt(format_args!("vkCmdDispatch {}x{}x{}", gx, gy, gz));
     vkCmdDispatch(sc.cmd, gx, gy, gz);
@@ -2056,8 +2311,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compute_driver_bounds_include_the_fourth_skin_weight() {
+        let mut addr = [0; OVK_MAX_SSBOS];
+        let mut size = [0; OVK_MAX_SSBOS];
+        addr[1] = 0x1_0040_0000;
+        size[1] = 482304;
+        let table = compute_driver_constants(&addr, &size);
+        // The translated shader checks the fourth weight against c0[50].xyz.
+        // A missing size rejected 460 vertices in each of two captured poses.
+        let descriptor = table[50];
+        let base = u64::from(descriptor[0]) | (u64::from(descriptor[1]) << 32);
+        let fourth = addr[1] + 272 * 24 + 20;
+        assert!(fourth.wrapping_sub(base) < u64::from(descriptor[2]));
+        assert_eq!(descriptor[2], 482304);
+        assert_eq!(table[49], [0; 4]);
+    }
+
     fn sampled_binding(nvn_slot: i32) -> ShaderBindingRecord {
         ShaderBindingRecord { set: 1, binding: 1, kind: 4, writable: 0, nvn_slot, sampler_slot: -1, size_bytes: 0 }
+    }
+
+    #[test]
+    fn a_split_during_binding_restarts_only_the_unrecorded_draw() {
+        let mut sc = OvkSubmitCtx::default();
+        let mut pending = Some(1.0);
+        let mut ops = Vec::new();
+        let done = record_with_flush_retry(&mut sc, |sc| {
+            ops.push(if pending.take().is_some() { "clear" } else { "load" });
+            if sc.flush_count == 0 {
+                sc.flush_count += 1;
+                return false;
+            }
+            ops.push("draw");
+            sc.flush_count += 1; // GPU sync after a successful draw must not repeat it.
+            true
+        });
+        assert!(done);
+        assert_eq!(ops, ["clear", "load", "draw"]);
+        let mut attempts = 0;
+        assert!(!record_with_flush_retry(&mut sc, |sc| {
+            attempts += 1;
+            sc.flush_count += 1;
+            false
+        }));
+        assert_eq!(attempts, 2, "a draw too large for a fresh buffer cannot loop forever");
+    }
+
+    #[test]
+    fn a_shadow_clear_must_cover_the_entire_depth_only_pass() {
+        let mut st = OvkReplayState::new();
+        st.num_colors = 0;
+        st.has_scissor = true;
+        st.sc_x = 0;
+        st.sc_y = 0;
+        st.sc_w = 200;
+        st.sc_h = 200;
+        assert!(full_depth_clear(&st, 200, 200));
+        assert!(!full_depth_clear(&st, 200, 201));
+        st.sc_x = 1;
+        assert!(!full_depth_clear(&st, 200, 200));
+        st.has_scissor = false;
+        assert!(full_depth_clear(&st, 200, 200));
+        st.num_colors = 1;
+        assert!(!full_depth_clear(&st, 200, 200));
     }
 
     #[test]
@@ -2065,16 +2382,27 @@ mod tests {
         let mut st = OvkReplayState::new();
         // The game binds separate texture 3 of the fragment stage (slot 128 + 3 in a binding record).
         st.sep_tex_bound[1][3] = true;
-        assert!(tex_slot_is_bound(&st, 1, &sampled_binding(131)));
+        st.sep_tex_handle[1][3] = 42;
+        let mut separate = sampled_binding(131);
+        separate.sampler_slot = 4;
+        assert_eq!(sampled_handle(&st, 1, &separate), Some((42, false)));
+        st.sep_samp_bound[1][4] = true;
+        assert_eq!(sampled_handle(&st, 1, &separate), Some((42, true)));
+        st.sep_samp_handle[1][4] = 9;
+        assert_eq!(sampled_handle(&st, 1, &separate), Some(((9 << 32) | 42, true)));
         // Index 3 of the textures that are bound with a sampler is another slot, and it is empty.
-        assert!(!tex_slot_is_bound(&st, 1, &sampled_binding(3)));
-        assert!(!tex_slot_is_bound(&st, 0, &sampled_binding(131)));
+        assert_eq!(sampled_handle(&st, 1, &sampled_binding(3)), None);
+        assert_eq!(sampled_handle(&st, 0, &separate), None);
 
         st.tex_bound[1][3] = true;
         st.sep_tex_bound[1][3] = false;
-        assert!(tex_slot_is_bound(&st, 1, &sampled_binding(3)));
-        assert!(!tex_slot_is_bound(&st, 1, &sampled_binding(131)));
-        assert!(!tex_slot_is_bound(&st, 1, &sampled_binding(-1)));
+        st.tex_handle[1][3] = (7 << 32) | 17;
+        let mut combined = sampled_binding(3);
+        assert_eq!(sampled_handle(&st, 1, &combined), Some(((7 << 32) | 17, true)));
+        combined.sampler_slot = 4;
+        assert_eq!(sampled_handle(&st, 1, &combined), Some(((9 << 32) | 17, true)));
+        assert_eq!(sampled_handle(&st, 1, &separate), None);
+        assert_eq!(sampled_handle(&st, 1, &sampled_binding(-1)), None);
         // Nothing is bound: the lookup gives no texture and does not read past a table.
         unsafe {
             assert!(bound_texture(&st, 1, &sampled_binding(131), true, None, None).is_null());

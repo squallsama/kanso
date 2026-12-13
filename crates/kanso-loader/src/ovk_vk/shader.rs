@@ -6,7 +6,7 @@ use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use kanso_vk::spv::{
-    desc_type_for_kind, detect_spv_execution_model, find_texel_buffer_bindings, patch_spv_descriptor_set,
+    desc_type_for_kind, detect_spv_execution_model, patch_spv_descriptor_set, resolve_texture_bindings,
     vk_shader_stage_bit, ShaderBindingRecord, TexSlot, SPV_EXEC_FRAGMENT, SPV_EXEC_GEOMETRY, SPV_EXEC_GL_COMPUTE,
     SPV_EXEC_VERTEX, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
 };
@@ -106,6 +106,7 @@ pub(crate) unsafe fn get_or_create_shader(_code_cpu: &[u8], hash: [u8; 8], _stag
 
     let (stage, vk_stage) = resolve_spv_stage_and_bit(&words, pack_stage);
     if stage == 0 {
+        kanso_vk::spv_vs_outputs::strip_single_viewport_output(&mut words);
         kanso_vk::spv_vs_outputs::init_vertex_vec4_outputs(&mut words);
     } else if stage == 1 {
         patch_spv_descriptor_set(&mut words, 1);
@@ -113,63 +114,65 @@ pub(crate) unsafe fn get_or_create_shader(_code_cpu: &[u8], hash: [u8; 8], _stag
         patch_spv_descriptor_set(&mut words, 2);
     }
 
-    let texel_bufs = find_texel_buffer_bindings(&words);
     let mut bindings = Vec::with_capacity(bcnt);
     let mut binding_is_texel_buf = Vec::with_capacity(bcnt);
     let mut binding_texel_storage = Vec::with_capacity(bcnt);
     let mut vk_bindings = Vec::with_capacity(bcnt);
     let mut uses_c1 = false;
     let mut texel_hit_cnt = 0u32;
-    for i in 0..bcnt {
-        let off = i * 24;
-        if off + 24 > bbytes.len() {
-            break;
-        }
-        if let Some(mut rec) = ShaderBindingRecord::parse_24b(&bbytes[off..off + 24], stage) {
+    for bytes in bbytes.as_chunks::<24>().0.iter().take(bcnt) {
+        if let Some(mut rec) = ShaderBindingRecord::parse_24b(bytes, stage) {
             if stage == 2 && rec.set == 0 {
                 rec.set = 2;
             }
-            if rec.nvn_slot == 1 && rec.kind == 0 {
-                uses_c1 = true;
-            }
-            if rec.kind == 4
-                && matches!(rec.tex_slot(), TexSlot::Separate(_))
-                && rec.sep_sampler_index().is_none()
-                && !NO_SAMPLER_SLOT_SEEN.swap(true, Ordering::Relaxed)
-            {
-                log_rust_locked(format_args!(
-                    "[ouncevk] the shader pack names no sampler for separate textures (a pack of nxkit before 0.19.0): they get the default sampler until the pack is built again"
-                ));
-            }
-            let tb_match =
-                texel_bufs.iter().find(|&&(s, b, _)| s == rec.set && b == rec.binding).map(|&(_, _, is_stor)| is_stor);
-            let is_tb = tb_match.is_some();
-            let is_tb_stor = tb_match.unwrap_or(false) || (is_tb && rec.kind == 5);
-            if is_tb {
-                texel_hit_cnt += 1;
-            }
-            let dtype = if is_tb {
-                if is_tb_stor {
-                    VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-                } else {
-                    VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
-                }
-            } else {
-                desc_type_for_kind(rec.kind)
-            };
-            vk_bindings.push(VkDescriptorSetLayoutBinding {
-                binding: rec.binding,
-                descriptorType: dtype,
-                descriptorCount: 1,
-                stageFlags: vk_stage,
-                pImmutableSamplers: null(),
-            });
             bindings.push(rec);
-            binding_is_texel_buf.push(is_tb);
-            binding_texel_storage.push(is_tb_stor);
         }
     }
+    if stage == 0 {
+        kanso_vk::spv::fix_legacy_adjacency_slots(hash, &mut bindings);
+    }
+    let texel_bufs = resolve_texture_bindings(&words, &mut bindings);
+    for rec in &bindings {
+        if rec.nvn_slot == 1 && rec.kind == 0 {
+            uses_c1 = true;
+        }
+        let tb_match =
+            texel_bufs.iter().find(|&&(s, b, _)| s == rec.set && b == rec.binding).map(|&(_, _, is_stor)| is_stor);
+        let is_tb = tb_match.is_some();
+        let is_tb_stor = tb_match.unwrap_or(false) || (is_tb && rec.kind == 5);
+        if is_tb {
+            texel_hit_cnt += 1;
+        }
+        let dtype = if is_tb {
+            if is_tb_stor {
+                VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+            } else {
+                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+            }
+        } else {
+            desc_type_for_kind(rec.kind)
+        };
+        vk_bindings.push(VkDescriptorSetLayoutBinding {
+            binding: rec.binding,
+            descriptorType: dtype,
+            descriptorCount: 1,
+            stageFlags: vk_stage,
+            pImmutableSamplers: null(),
+        });
+        binding_is_texel_buf.push(is_tb);
+        binding_texel_storage.push(is_tb_stor);
+    }
 
+    if !NO_SAMPLER_SLOT_SEEN.load(Ordering::Relaxed)
+        && bindings.iter().zip(&binding_is_texel_buf).any(|(b, &texel)| {
+            !texel && b.kind == 4 && matches!(b.tex_slot(), TexSlot::Separate(_)) && b.sep_sampler_index().is_none()
+        })
+        && !NO_SAMPLER_SLOT_SEEN.swap(true, Ordering::Relaxed)
+    {
+        log_rust_locked(format_args!(
+            "[ouncevk] missing separate sampler after legacy lookup; using default sampler. Rebuild the pack with nxkit 0.19.0 or newer."
+        ));
+    }
     let prev_max = MAX_SHADER_BINDS_SEEN.load(Ordering::Relaxed);
     if (bindings.len() as u32) > prev_max {
         MAX_SHADER_BINDS_SEEN.store(bindings.len() as u32, Ordering::Relaxed);

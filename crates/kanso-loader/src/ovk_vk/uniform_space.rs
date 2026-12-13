@@ -31,6 +31,24 @@ pub fn range(bound: usize, declared: usize, off: usize, cap: usize) -> u64 {
     align_up(bound.max(declared).max(1)).min(cap.saturating_sub(off)) as u64
 }
 
+/// With `VK_EXT_robustness2` (`robustBufferAccess2`), out-of-range uniform reads return zero in hardware, so no
+/// trailing zero padding or declared-size descriptor inflation is needed.
+pub fn reserve_for(bound: usize, declared: usize, robust_buffer_access2: bool) -> usize {
+    if robust_buffer_access2 {
+        align_up(bound.max(1))
+    } else {
+        reserve(bound, declared)
+    }
+}
+
+pub fn range_for(bound: usize, declared: usize, off: usize, cap: usize, robust_buffer_access2: bool) -> u64 {
+    if robust_buffer_access2 {
+        align_up(bound.max(1)).min(cap.saturating_sub(off)) as u64
+    } else {
+        range(bound, declared, off, cap)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,5 +76,16 @@ mod tests {
         let off = CAP - 0x2000;
         assert_eq!(range(0x100, 0x10000, off, CAP), 0x2000);
         assert!(range(0x100, 0x10000, off, CAP) >= reserve(0x100, 0x10000) as u64);
+    }
+
+    #[test]
+    fn robust_buffer_access2_omits_zero_tail_and_uses_aligned_bound_range() {
+        assert_eq!(reserve_for(0x100, 0x10000, true), 0x100);
+        assert_eq!(reserve_for(0x160, 0x10000, true), 0x200);
+        assert_eq!(reserve_for(0, 0x10000, true), ALIGN);
+        assert_eq!(range_for(0x160, 0x10000, 0x1000, CAP, true), 0x200);
+        assert_eq!(range_for(0x3000, 0x10000, CAP - 0x2000, CAP, true), 0x2000);
+        assert_eq!(reserve_for(0x100, 0x10000, false), reserve(0x100, 0x10000));
+        assert_eq!(range_for(0x100, 0x10000, 0x1000, CAP, false), range(0x100, 0x10000, 0x1000, CAP));
     }
 }

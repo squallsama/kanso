@@ -51,10 +51,10 @@ const WRITE_WAIT_MS: u64 = 2_000;
 const CRASH_REPORT_WAIT_MS: u64 = 5_000;
 /// How long a thread that called `svcExitProcess` waits for the deadline thread to end the process.
 const EXIT_PARK_MS: u64 = 6_000;
-/// How long a second thread waits for the first one's terminal call before it exits the process itself.
-const TERMINAL_WAIT_MS: u64 = 3_000;
 /// How long the thread that asked for the restart waits for the system to end the process.
 const RESTART_GRACE_MS: u64 = 3_500;
+/// A competing exit and the heartbeat share the same fallback, after the owner's grace period.
+const TERMINAL_WAIT_MS: u64 = RESTART_GRACE_MS + 500;
 /// The deadline thread looks at the counters this often.
 const POLL_MS: u64 = 100;
 /// A run that ends with no new frame for this long says so in its reason (a frozen game).
@@ -336,7 +336,7 @@ static DEADLINE_FAILED: AtomicBool = AtomicBool::new(false);
 /// What [`poll`] saw last: the present count, and whether the capture was asked for.
 static POLL_PRESENTS: AtomicU32 = AtomicU32::new(0);
 static POLL_CAPTURE_ASKED: AtomicBool = AtomicBool::new(false);
-/// System tick of the terminal call; 0 = not yet.
+/// System tick of the restart request, refreshed once if the request succeeds; 0 = not yet.
 static TERMINAL_TICK: AtomicU64 = AtomicU64::new(0);
 /// Set by the deadline thread, cleared by the present path when it takes the capture.
 static CAPTURE_REQ: AtomicBool = AtomicBool::new(false);
@@ -372,7 +372,7 @@ fn first_frame_ms() -> Option<u64> {
 
 /// The frames presented so far, on both present paths (translated and passthrough).
 fn presents() -> u32 {
-    crate::ovk_vk::present::present_count().saturating_add(crate::ovk_vk::pass_present::pass_present_count())
+    crate::ovk_vk::total_presents()
 }
 
 /// Reads the flag file once, early on the main thread. `t0_arg` is the value of the `autotest_t0=` argument
@@ -587,6 +587,10 @@ unsafe fn wait_written() {
     }
 }
 
+fn secondary_wait_ms(start: u64, now: u64) -> u64 {
+    TERMINAL_WAIT_MS.saturating_sub(ticks_to_ms(now.saturating_sub(start)))
+}
+
 /// The terminal call: restart the program, and when that returns, end the process. A second thread that gets
 /// here waits for the first one and then ends the process without a restart.
 unsafe fn terminal() -> ! {
@@ -595,13 +599,25 @@ unsafe fn terminal() -> ! {
         // On success the system ends this process and starts the title again; the call may return first.
         // Then this thread must not end the process itself: a process that ends on its own while the system
         // is about to end it shows the system's error screen before the title starts again. So wait for the
-        // system, and end the process here only when the system did not (the heartbeat does the same after 4 s).
+        // system. Count the grace period from acceptance, not from the start of the IPC call.
         let rc = crate::ffi_switch::appletRestartProgram(core::ptr::null(), 0);
         if crate::ffi_switch::r_succeeded(rc) {
+            TERMINAL_TICK.store(arm_get_system_tick().max(1), Ordering::Release);
             sleep_ms(RESTART_GRACE_MS);
         }
     } else {
-        sleep_ms(TERMINAL_WAIT_MS);
+        // A successful return can move the deadline once while this thread sleeps.
+        // A stuck request never moves it, so neither path waits indefinitely.
+        loop {
+            let start = TERMINAL_TICK.load(Ordering::Acquire);
+            let remaining = secondary_wait_ms(start, arm_get_system_tick());
+            if remaining > 0 {
+                sleep_ms(remaining);
+            }
+            if TERMINAL_TICK.load(Ordering::Acquire) == start {
+                break;
+            }
+        }
     }
     crate::ffi_switch::svc_exit_process_raw()
 }
@@ -683,7 +699,7 @@ pub fn on_heartbeat() {
         WRITTEN.store(true, Ordering::Release);
     }
     let t = TERMINAL_TICK.load(Ordering::Acquire);
-    if t != 0 && ticks_to_ms(arm_get_system_tick().saturating_sub(t)) > 4_000 {
+    if t != 0 && secondary_wait_ms(t, arm_get_system_tick()) == 0 && TERMINAL_TICK.load(Ordering::Acquire) == t {
         unsafe { crate::ffi_switch::svc_exit_process_raw() };
     }
     // The result is written (above) and no thread made the terminal call: make it here. With no deadline
@@ -829,6 +845,18 @@ mod tests {
         assert_eq!(decide(&c, 0, None, false), Action::Wait);
         assert_eq!(decide(&c, 59_999, None, false), Action::Wait);
         assert_eq!(decide(&c, 60_000, None, false), Action::Finish(Status::TimeoutNoFrame, Reason::NoFrame));
+    }
+
+    #[test]
+    fn a_second_exit_must_not_cut_short_a_successful_restart() {
+        let second = arm_get_system_tick_freq();
+        let start = second;
+        assert!(secondary_wait_ms(start, start) >= RESTART_GRACE_MS);
+        let accepted = start + second;
+        let first_deadline = start + 4 * second;
+        assert_eq!(secondary_wait_ms(start, first_deadline), 0, "stuck request");
+        assert_eq!(secondary_wait_ms(accepted, first_deadline), 1000, "accepted during the wait");
+        assert_eq!(secondary_wait_ms(accepted, first_deadline + second), 0);
     }
 
     #[test]

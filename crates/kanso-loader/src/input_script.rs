@@ -3,8 +3,8 @@
 //! With the file `sdmc:/kanso/input_script` the loader binds the game's controller reads
 //! (`nn::hid::GetNpadState(s)`, imported from the SDK module) to wrappers: each calls the game's own function and
 //! then adds the buttons and sticks the script holds now, for player 1 or handheld when that controller is
-//! connected. A run so reaches a place deep in a game (Super Smash Bros. Ultimate crashes when it enters Smash
-//! mode) with no hands on the menus.
+//! connected. With a USB recovery pad attached, `target handheld` prevents the same scripted button press
+//! from joining a second player. Physical input from the pad still reaches the game.
 //!
 //! Everything stays in the game process. The first version attached a virtual controller through the system's
 //! `hid:dbg` service; after a crash of the game with that controller attached, the console froze at the next
@@ -13,6 +13,7 @@
 //! The file has one step per line; `#` starts a comment. Times are in milliseconds.
 //!
 //! ```text
+//! target handheld      # only handheld; target default restores player 1 and handheld
 //! frames 60            # wait until the game has shown 60 more frames
 //! wait 2000            # wait 2 s
 //! press A              # press A for 100 ms, then release it
@@ -43,6 +44,7 @@ const STICK_MAX: i32 = 0x7FFF;
 /// One step of the script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    HandheldOnly(bool),
     Wait(u32),
     Frames(u32),
     Press { buttons: u64, ms: u32 },
@@ -110,6 +112,11 @@ pub fn parse_line(line: &str) -> Result<Option<Step>, String> {
         return Ok(None);
     };
     let step = match cmd.to_ascii_lowercase().as_str() {
+        "target" => match words.next() {
+            Some("handheld") => Step::HandheldOnly(true),
+            Some("default") => Step::HandheldOnly(false),
+            _ => return Err("expected target handheld or target default".into()),
+        },
         "wait" => Step::Wait(number(words.next(), "the time")?),
         "frames" => Step::Frames(number(words.next(), "the frame count")?),
         "press" => {
@@ -185,6 +192,7 @@ static STICK_ON: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(fals
 static READS: AtomicU32 = AtomicU32::new(0);
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 static IDS_SEEN: AtomicU64 = AtomicU64::new(0);
+static HANDHELD_ONLY: AtomicBool = AtomicBool::new(false);
 
 /// `NpadIdType::No1` and `NpadIdType::Handheld`: the script plays player 1.
 const NPAD_NO1: u32 = 0;
@@ -249,6 +257,9 @@ unsafe fn inject(states: *mut u8, count: usize, id: *const u32) {
         let state = core::slice::from_raw_parts_mut(states.add(k * STATE_SIZE), STATE_SIZE);
         if k == 0 && id < 64 && state[OFF_ATTRIBUTES] & ATTR_CONNECTED as u8 != 0 {
             IDS_SEEN.fetch_or(1 << id, Ordering::Relaxed);
+        }
+        if HANDHELD_ONLY.load(Ordering::Relaxed) && id != NPAD_HANDHELD {
+            continue;
         }
         if apply(state, id, buttons, sticks) {
             CHANGED.fetch_add(1, Ordering::Relaxed);
@@ -403,6 +414,7 @@ mod device {
                 IDS_SEEN.load(Ordering::Relaxed)
             ));
             match step {
+                Step::HandheldOnly(on) => super::HANDHELD_ONLY.store(*on, Ordering::Relaxed),
                 Step::Wait(ms) => sleep_ms(*ms),
                 Step::Frames(n) => {
                     let start = present_count();
@@ -513,6 +525,25 @@ mod tests {
             s[OFF_ATTRIBUTES] = 1;
         }
         s
+    }
+
+    #[test]
+    fn handheld_script_does_not_join_a_second_player_on_the_usb_pad() {
+        let mut pad = state(true, 0);
+        let mut handheld = pad;
+        let steps = parse("target handheld\npress A\ntarget default").unwrap();
+        assert_eq!(steps[0], Step::HandheldOnly(true));
+        assert_eq!(steps[2], Step::HandheldOnly(false));
+        HANDHELD_ONLY.store(true, Ordering::Relaxed);
+        BUTTONS.store(1, Ordering::Relaxed);
+        unsafe {
+            inject(pad.as_mut_ptr(), 1, &NPAD_NO1);
+            inject(handheld.as_mut_ptr(), 1, &NPAD_HANDHELD);
+        }
+        BUTTONS.store(0, Ordering::Relaxed);
+        HANDHELD_ONLY.store(false, Ordering::Relaxed);
+        assert_eq!(pad, state(true, 0));
+        assert_eq!(handheld, state(true, 1));
     }
 
     #[test]

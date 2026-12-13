@@ -10,7 +10,7 @@ use kanso_nvn::bands::{
 };
 use kanso_nvn::format::nvn_format_info;
 use kanso_nvn::layout::{tex_calc_layout, tex_level_geom_layer};
-use kanso_nvn::swizzle::deswizzle_level_tegra;
+use kanso_nvn::swizzle::{deswizzle_level_tegra, tegra_block_linear_off};
 
 const RGBA8: i32 = 0x25;
 const BC1: i32 = 0x42;
@@ -42,6 +42,38 @@ fn level_through_bands(geom: &OvkLevelGeom, storage: &[u8], budget: usize) -> Ve
         out.extend_from_slice(&part);
     }
     out
+}
+
+#[test]
+fn deswizzle_matches_individual_addresses_across_gobs_padding_and_mip_slices() {
+    // The banded and whole-level upload paths share the row copier. Check both against
+    // the individual Tegra byte addresses, including all partial 16-byte segments.
+    for width in [1, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 91, 103, 127, 128, 129, 193] {
+        let d = desc(2, width * 2, 38, 6, 2, 0x01);
+        let geom = geom_of(&d, 1);
+        assert_ne!(geom.base_offset, 0);
+        let storage = storage_of(&d);
+        let pitch = geom.row_bytes as usize + 7;
+        let mut expected = vec![0xa5; pitch * geom.rows as usize * geom.slices as usize];
+        for z in 0..geom.slices {
+            for y in 0..geom.rows {
+                for x in 0..geom.row_bytes {
+                    let off = tegra_block_linear_off(&geom, x, y, z).unwrap();
+                    expected[(z * geom.rows + y) as usize * pitch + x as usize] = storage[geom.base_offset + off];
+                }
+            }
+        }
+        let mut out = vec![0xa5; expected.len()];
+        assert!(deswizzle_level_tegra(&geom, &storage, &mut out, pitch));
+        assert_eq!(out, expected, "whole level, width {width}");
+        out.fill(0xa5);
+        for band in level_bands(&geom, pitch, pitch * 5).unwrap() {
+            let start = (band.z * geom.rows + band.y) as usize * pitch;
+            let end = start + band_len(&band, pitch).unwrap();
+            assert!(deswizzle_band_tegra(&geom, &band, &storage, &mut out[start..end], pitch));
+        }
+        assert_eq!(out, expected, "five-row bands, width {width}");
+    }
 }
 
 #[test]

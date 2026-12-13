@@ -2,7 +2,8 @@
 //! capture (or of a watch of the loader), one line of numbers for each layer and all layers in one picture.
 //!
 //! The loader writes a texture with layers as `texgpu_<key>.raw` (layer 0) and `texgpu_<key>_l<n>.raw`
-//! (layer `n`). The picture has one row for each texture and one column for each layer, so the six faces of
+//! (layer `n`). Per-pass depth dumps use `pass_<batch>_<pass>_d_<key>` with the same layer suffixes.
+//! The picture has one row for each snapshot and one column for each layer, so the six faces of
 //! the shadow map of a point light are side by side and the maps of different lights are below each other.
 //!
 //! The colours of the picture:
@@ -11,7 +12,7 @@
 //! - dark blue to light grey: a depth from `--layers-from` (0.95 when not given) to 1. The depths of a shadow
 //!   map are near 1, so the range starts high.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -49,16 +50,24 @@ pub fn layer_stats(depths: &[f32]) -> LayerStats {
 }
 
 /// The key of the texture and the layer from the name of a file of the loader: `texgpu_26811a4788_l2.raw`
-/// gives `("26811a4788", 2)`. `None` for a file that is not a picture of a texture.
+/// gives `("26811a4788", 2)`. A depth pass keeps its batch and pass numbers in the key.
 pub fn texture_key(file_name: &str) -> Option<(String, u32)> {
-    let rest = file_name.strip_prefix("texgpu_")?.strip_suffix(".raw")?;
-    match rest.rsplit_once("_l") {
-        Some((key, layer)) if !key.is_empty() && !layer.is_empty() && layer.bytes().all(|b| b.is_ascii_digit()) => {
-            Some((key.to_string(), layer.parse().ok()?))
-        }
-        _ if rest.is_empty() => None,
-        _ => Some((rest.to_string(), 0)),
-    }
+    let stem = file_name.strip_suffix(".raw")?;
+    let (name, layer) = match stem.rsplit_once("_l") {
+        Some((name, layer)) => (name, layer.parse().ok()?),
+        None => (stem, 0),
+    };
+    let (key, id) = if let Some(id) = name.strip_prefix("texgpu_") {
+        (id, id)
+    } else {
+        let (batch, rest) = name.strip_prefix("pass_")?.split_once('_')?;
+        let (pass, id) = rest.split_once("_d_")?;
+        batch.parse::<u32>().ok()?;
+        pass.parse::<u32>().ok()?;
+        (name, id)
+    };
+    u64::from_str_radix(id, 16).ok()?;
+    Some((key.to_string(), layer))
 }
 
 /// The colour of one depth in the picture (red, green, blue).
@@ -107,47 +116,50 @@ pub fn run(dir: &Path, out: &Path, from: f32) -> Result<(), String> {
             files.entry(key).or_default().insert(layer, path);
         }
     }
-    let mut rows: Vec<Vec<Layer>> = Vec::new();
+    let mut rows = Vec::new();
+    let mut columns = BTreeSet::new();
     for (key, layers) in &files {
         if layers.len() < 2 {
             continue;
         }
-        let mut row = Vec::new();
+        let mut row = BTreeMap::new();
+        let label = if key.starts_with("pass_") { key.clone() } else { format!("texgpu_{key}") };
         for (n, path) in layers {
             match read_layer(path) {
                 Ok(layer) => {
                     let s = layer_stats(&layer.depths);
                     println!(
-                        "texgpu_{key} layer {n}: {}x{} below 1: {} outside 0..1: {} min {}",
+                        "{label} layer {n}: {}x{} below 1: {} outside 0..1: {} min {}",
                         layer.w,
                         layer.h,
                         s.below_one,
                         s.outside,
                         s.min.map_or("-".to_string(), |m| m.to_string()),
                     );
-                    row.push(layer);
+                    row.insert(*n, layer);
                 }
-                Err(e) => println!("texgpu_{key} layer {n}: not read: {e}"),
+                Err(e) => println!("{label} layer {n}: not read: {e}"),
             }
         }
         if !row.is_empty() {
+            // A missing or unreadable face must not shift the remaining faces left.
+            columns.extend(layers.keys().copied());
             rows.push(row);
         }
     }
     if rows.is_empty() {
-        return Err(format!("{}: no depth texture with layers (texgpu_<key>_l<n>.raw)", dir.display()));
+        return Err(format!("{}: no layered depth snapshots (texgpu_* or pass_*_d_*)", dir.display()));
     }
     // Each cell has the size of the largest layer, and one column of green between the cells.
-    let cell_w = rows.iter().flatten().map(|l| l.w).max().unwrap_or(1);
-    let cell_h = rows.iter().flatten().map(|l| l.h).max().unwrap_or(1);
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(1);
-    let (w, h) = ((cell_w + 1) * columns, cell_h * rows.len());
+    let cell_w = rows.iter().flat_map(|r| r.values()).map(|l| l.w).max().unwrap_or(1);
+    let cell_h = rows.iter().flat_map(|r| r.values()).map(|l| l.h).max().unwrap_or(1);
+    let (w, h) = ((cell_w + 1) * columns.len(), cell_h * rows.len());
     let row_bytes = bmp_row_bytes(w);
     let mut bmp = bmp_header(w, h);
     for row in &rows {
         for y in 0..cell_h {
             let start = bmp.len();
-            for column in 0..columns {
+            for column in &columns {
                 let layer = row.get(column);
                 for x in 0..cell_w {
                     let [r, g, b] = match layer {
@@ -178,6 +190,18 @@ mod tests {
         assert_eq!(texture_key("pass_0_001_c0_50c1604788.raw"), None);
         assert_eq!(texture_key("texgpu_26811a4788.bmp"), None);
         assert_eq!(texture_key("texgpu_.raw"), None);
+    }
+
+    #[test]
+    fn depth_pass_layers_keep_their_batch_and_pass_identity() {
+        let (key, layer) = texture_key("pass_0_009_d_520341a788.raw").unwrap();
+        assert_eq!(layer, 0);
+        assert_eq!(texture_key("pass_0_009_d_520341a788_l5.raw"), Some((key.clone(), 5)));
+        for other in ["pass_1_009_d_520341a788.raw", "pass_0_010_d_520341a788.raw", "texgpu_520341a788.raw"] {
+            assert_ne!(texture_key(other).unwrap().0, key);
+        }
+        assert_eq!(texture_key("pass_0_009_c0_520341a788_l1.raw"), None);
+        assert_eq!(texture_key("pass_0_009_d_520341a788_lx.raw"), None);
     }
 
     #[test]

@@ -301,6 +301,26 @@ unsafe fn query_extended_dynamic_state_locked(phys: VkPhysicalDevice) -> bool {
     eds.extendedDynamicState == VK_TRUE
 }
 
+unsafe fn query_robustness2_locked(phys: VkPhysicalDevice) -> bool {
+    if !query_device_extension_locked(phys, b"VK_EXT_robustness2") {
+        return false;
+    }
+    let mut r2 = crate::vk_ffi::VkPhysicalDeviceRobustness2FeaturesEXT {
+        sType: crate::vk_ffi::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+        pNext: null_mut(),
+        robustBufferAccess2: 0,
+        robustImageAccess2: 0,
+        nullDescriptor: 0,
+    };
+    let mut f2 = VkPhysicalDeviceFeatures2 {
+        sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        pNext: &mut r2 as *mut _ as *mut c_void,
+        features: VkPhysicalDeviceFeatures::default(),
+    };
+    vkGetPhysicalDeviceFeatures2(phys, &mut f2);
+    r2.robustBufferAccess2 == VK_TRUE
+}
+
 pub(crate) unsafe fn create_swapchain_and_sync(req_w: u32, req_h: u32) -> bool {
     let (phys, dev, surf, q_fam) = {
         let vk = OVK_VK.lock();
@@ -497,6 +517,9 @@ pub(crate) unsafe fn create_swapchain_and_sync(req_w: u32, req_h: u32) -> bool {
                 (t_pc2.wrapping_sub(t_pc1) * 1000) / freq,
             ));
             if let Some(ref d) = cache_data {
+                // The file is already durable. Start the first save interval at
+                // load, not at console boot (otherwise max_wait fires at once).
+                LAST_PIPE_SAVE_TICK.store(t_pc2.max(1), Ordering::Relaxed);
                 SAVED_CACHE_SIZE.store(d.len() as u32, Ordering::Relaxed);
                 SAVED_CACHE_HASH.store(fnv1a64(d), Ordering::Relaxed);
             }
@@ -552,13 +575,15 @@ unsafe fn load_pipeline_cache_blob_locked(ppath: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn save_gate() -> SaveGate {
-    let freq = arm_get_system_tick_freq().max(1);
-    SaveGate { quiet: freq * 4, max_wait: freq * 45, burst: 256, min_gap: freq * 15 }
+fn save_gate(freq: u64, saved_size: u32) -> SaveGate {
+    // A snapshot rewrites the entire cache under SHIM. Amortize large files
+    // at ~256 KiB/s, bounded so even a constantly changing cache gets saved.
+    let gap = u64::from(saved_size).div_ceil(256 * 1024).clamp(15, 120);
+    SaveGate { quiet: freq * 4, max_wait: freq * 45, burst: 256, min_gap: freq * gap }
 }
 
 fn pipe_cache_save_due() -> bool {
-    let gate = save_gate();
+    let gate = save_gate(arm_get_system_tick_freq().max(1), SAVED_CACHE_SIZE.load(Ordering::Relaxed));
     let now = arm_get_system_tick();
     // The tick of the last try, good or failed.
     let last_save = LAST_PIPE_SAVE_TICK.load(Ordering::Relaxed);
@@ -572,7 +597,7 @@ fn pipe_cache_save_due() -> bool {
 }
 
 /// Saves the Vulkan pipeline cache to SD if new pipelines were compiled and the save gate
-/// (`kanso_vk::pipe_gaps::SaveGate`: 2 s quiet, or 10 s since the last save, or 64 new) is open.
+/// (`kanso_vk::pipe_gaps::SaveGate`, including the size-dependent minimum interval) is open.
 /// Caller MUST hold `SHIM_LOCK` (`kanso_shims_tls_enter`).
 pub(crate) unsafe fn maybe_save_pipeline_cache_locked(cur_frame: u32) {
     if !pipe_cache_save_due() {
@@ -1003,6 +1028,16 @@ pub(crate) unsafe fn ensure_nvn_device() -> bool {
         depthClampZeroOne: VK_TRUE,
     };
     log_rust_locked(format_args!("[ouncevk] depth clamp to 0..1 (VK_EXT_depth_clamp_zero_one): {}", dczo_ok as u8));
+    let r2_ok = query_robustness2_locked(pdev);
+    log_rust_locked(format_args!("[ouncevk] robustBufferAccess2 (VK_EXT_robustness2): {}", r2_ok as u8));
+    let r2_next = if dczo_ok { &mut dczo_f as *mut _ as *mut c_void } else { &mut sdp_f as *mut _ as *mut c_void };
+    let mut r2_f = crate::vk_ffi::VkPhysicalDeviceRobustness2FeaturesEXT {
+        sType: crate::vk_ffi::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+        pNext: r2_next,
+        robustBufferAccess2: VK_TRUE,
+        robustImageAccess2: 0,
+        nullDescriptor: 0,
+    };
     let mut dev_exts: Vec<*const c_char> = Vec::new();
     dev_exts.push(c"VK_KHR_swapchain".as_ptr());
     if dcc_ok {
@@ -1014,10 +1049,13 @@ pub(crate) unsafe fn ensure_nvn_device() -> bool {
     if eds_ok {
         dev_exts.push(c"VK_EXT_extended_dynamic_state".as_ptr());
     }
+    if r2_ok {
+        dev_exts.push(c"VK_EXT_robustness2".as_ptr());
+    }
 
     let dci = VkDeviceCreateInfo {
         sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        pNext: if dczo_ok { &mut dczo_f as *mut _ as *const c_void } else { &mut sdp_f as *mut _ as *const c_void },
+        pNext: if r2_ok { &mut r2_f as *mut _ as *const c_void } else { r2_next as *const c_void },
         flags: 0,
         queueCreateInfoCount: 1,
         pQueueCreateInfos: &dqci,
@@ -1060,6 +1098,7 @@ pub(crate) unsafe fn ensure_nvn_device() -> bool {
         vk.q_fam = q_fam;
         vk.phys_props = props;
         vk.has_depth_clip_control = dcc_ok;
+        vk.has_robust_buffer_access2 = r2_ok;
         vk.fp16_enabled = fp16_ok;
         vk.coop_matrix_enabled = coop_ok;
         vk.surface = surface;
@@ -1182,6 +1221,17 @@ pub(crate) unsafe fn shutdown() {
 
 #[cfg(test)]
 mod shader_cache_tests {
+    #[test]
+    fn a_warm_large_cache_does_not_rewrite_the_whole_file_during_a_burst() {
+        // pika13: 177–217 ms with all shim users blocked for each save.
+        let gate = super::save_gate(1000, 29_937_014);
+        let loaded = 1_000_000;
+        assert!(!gate.should_save(323, 0, loaded + 50_000, loaded + 49_000, loaded));
+        assert!(!gate.should_save(445, 0, loaded + 75_000, loaded + 70_000, loaded));
+        assert!(gate.should_save(445, 0, loaded + 120_000, loaded + 70_000, loaded));
+        assert!(super::save_gate(1000, 0).should_save(323, 0, loaded + 50_000, loaded + 49_000, 0));
+    }
+
     /// The bytes Mesa reads from a `MESA_SHADER_CACHE_MAX_SIZE` value: a number with K, M or G (no suffix: G).
     fn mesa_size_bytes(v: &str) -> u64 {
         let digits = v.bytes().take_while(u8::is_ascii_digit).count();

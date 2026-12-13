@@ -385,6 +385,18 @@ enum Step {
     Stopped(Classification),
 }
 
+const REPORT_INDEX: &str = "/kanso/reports/reports.txt";
+
+fn report_snapshot(mtp: &mut UsbMtpBackend) -> Option<Vec<u8>> {
+    if let Ok(bytes) = mtp.read_file(REPORT_INDEX) {
+        return Some(bytes);
+    }
+    // The menu creates reports.txt only after the first report. A failed transfer
+    // of an existing file must not turn the entire history into this run's reports.
+    let files = mtp.list_dir("/kanso/reports").ok()?;
+    (!files.iter().any(|entry| entry.name.eq_ignore_ascii_case("reports.txt"))).then(Vec::new)
+}
+
 /// Runs one game. `mtp` holds an open session on entry; on return it holds one again when the
 /// device is back.
 fn run_one(mtp: &mut Option<UsbMtpBackend>, o: &Options, t: &TitleEntry, res_dir: &Path) -> Step {
@@ -394,6 +406,7 @@ fn run_one(mtp: &mut Option<UsbMtpBackend>, o: &Options, t: &TitleEntry, res_dir
             note: String::from("no MTP session before the launch"),
         }));
     };
+    let reports_before = report_snapshot(m);
     if let Err(e) = prepare_and_launch(m, &o.autotest, &t.dir, t.title_id) {
         // The session may be broken; get a fresh one for the next game.
         *mtp = None;
@@ -466,6 +479,19 @@ fn run_one(mtp: &mut Option<UsbMtpBackend>, o: &Options, t: &TitleEntry, res_dir
     let m = mtp.as_mut().expect("set above");
     let p = pull_results(m, res_dir, t.title_id);
     let mut c = testrun::classify(p.run_result.as_deref(), p.loader_log.as_deref(), p.crash_log.as_deref());
+    if let Some(before) = reports_before
+        && let Some(after) = report_snapshot(m)
+    {
+        let status = m.read_file("/kanso/reports/status.txt").unwrap_or_default();
+        c.new_hos_reports = testrun::checked_hos_reports(&before, &after, &String::from_utf8_lossy(&status));
+    }
+    match &c.new_hos_reports {
+        Some(codes) if !codes.is_empty() => eprintln!("  new HOS reports during this run: {}", codes.join(", ")),
+        None => {
+            eprintln!("  HOS report comparison unavailable; the loader result alone cannot confirm a clean restart")
+        }
+        _ => {}
+    }
     if p.loader_log.is_none() && p.run_result.is_none() {
         c.stopped_at.get_or_insert_with(|| String::from("no loader.log and no run.result"));
     }

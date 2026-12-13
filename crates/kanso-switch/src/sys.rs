@@ -65,13 +65,12 @@ mod imp {
 
     use crate::ffi::{
         appletRequestLaunchApplication, appletRestartProgram, close, envHasNextLoad, envSetNextLoad, fsFileClose,
-        fsFileGetSize, fsFileRead, fsFsClose, fsFsOpenFile, fsldrExit, fsldrInitialize, fsldrOpenCodeFileSystem,
-        fsync, lrExit, lrInitialize, lrLrResolveProgramPath, lrOpenLocationResolver, lrOpenRegisteredLocationResolver,
+        fsFileGetSize, fsFileRead, fsFsClose, fsFsOpenFile, fsldrExit, fsldrInitialize, fsldrOpenCodeFileSystem, fsync,
+        lrExit, lrInitialize, lrLrResolveProgramPath, lrOpenLocationResolver, lrOpenRegisteredLocationResolver,
         lrRegLrResolveProgramPath, nsExit, nsInitialize, nsListApplicationContentMetaStatus, nsListApplicationRecord,
-        open, r_succeeded, service_close, svcGetInfo, write, CUR_PROCESS_HANDLE, FS_CONTENT_ATTRIBUTES_NONE,
-        FS_MAX_PATH, FS_OPEN_MODE_READ, FS_READ_OPTION_NONE, FsCodeInfo, INFO_TYPE_PROGRAM_ID,
-        NCM_CONTENT_META_TYPE_APPLICATION, NsApplicationContentMetaStatus, NsApplicationRecord, O_APPEND, O_WRONLY,
-        Service,
+        open, r_succeeded, service_close, svcGetInfo, write, FsCodeInfo, NsApplicationContentMetaStatus,
+        NsApplicationRecord, Service, CUR_PROCESS_HANDLE, FS_CONTENT_ATTRIBUTES_NONE, FS_MAX_PATH, FS_OPEN_MODE_READ,
+        FS_READ_OPTION_NONE, INFO_TYPE_PROGRAM_ID, NCM_CONTENT_META_TYPE_APPLICATION, O_APPEND, O_WRONLY,
     };
     use crate::fs::{sd_create_dir_all, sd_is_dir, sd_read_file, sd_remove_file, sd_write_file, to_cstr};
     use crate::mtp_bridge;
@@ -358,13 +357,7 @@ mod imp {
                 let mut metas = [NsApplicationContentMetaStatus::default(); 16];
                 let mut meta_count: i32 = 0;
                 let mrc = unsafe {
-                    nsListApplicationContentMetaStatus(
-                        rec.application_id,
-                        0,
-                        metas.as_mut_ptr(),
-                        16,
-                        &mut meta_count,
-                    )
+                    nsListApplicationContentMetaStatus(rec.application_id, 0, metas.as_mut_ptr(), 16, &mut meta_count)
                 };
                 let has_installed_app = r_succeeded(mrc)
                     && metas.iter().take(meta_count.max(0) as usize).any(|m| {

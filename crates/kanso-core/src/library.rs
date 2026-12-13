@@ -638,23 +638,17 @@ fn is_first_split_nup_part(lower: &str) -> bool {
 }
 
 fn is_secondary_split_part(lower: &str) -> bool {
-    // Handles *.part2.nup, *.002.nup, *.02.nup, etc.
-    for sep in [".part", ".0"] {
-        if let Some(idx) = lower.rfind(sep) {
-            let rest = &lower[idx + 1..];
-            if rest.ends_with(".nup") || rest.ends_with(".nsp") || rest.ends_with(".nsz") {
-                let digits: String =
-                    rest.chars().take_while(|c| c.is_ascii_digit() || c.is_ascii_alphabetic()).collect();
-                if digits == "00" || digits == "000" || digits == "001" || digits == "part1" || digits == "part01" {
-                    return false;
-                }
-                if rest.starts_with("part") || rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                    return true;
-                }
-            }
-        }
+    // Only a complete suffix before the extension marks a part, not the .0 in v1.0.2.
+    let Some((_, suffix)) = lower.rsplit_once('.').and_then(|(stem, _)| stem.rsplit_once('.')) else {
+        return false;
+    };
+    if let Some(part) = suffix.strip_prefix("part") {
+        return !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && !matches!(part, "1" | "01");
     }
-    false
+    suffix.len() >= 2
+        && suffix.starts_with('0')
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && !matches!(suffix, "00" | "000" | "001")
 }
 
 pub fn is_emulator_tool(entry: &GameEntry) -> bool {
@@ -2027,6 +2021,29 @@ mod tests {
         assert_eq!(games[0].title_id, 0x0100A3D008C5C000);
         assert!(games[0].update_path.is_some());
         assert_eq!(games[0].dlc_count, 1);
+    }
+
+    #[test]
+    fn scan_library_skips_only_secondary_package_parts() {
+        let mut fs = MockFs::new();
+        for name in ["A.part1.nup", "A.part2.nup", "B.00.nsp", "B.02.nsp", "C.001.nsz", "C.002.nsz"] {
+            fs.add_file(&format!("/games/{name}"), b"package");
+        }
+        let games = scan_library(&fs, "/games", false);
+        assert_eq!(games.len(), 3);
+        for name in ["A.part1.nup", "B.00.nsp", "C.001.nsz"] {
+            assert!(games.iter().any(|g| g.path.ends_with(name) && g.redundant_packages.is_empty()));
+        }
+    }
+
+    #[test]
+    fn scan_library_recognizes_versioned_nup_names() {
+        let mut fs = MockFs::new();
+        fs.add_file("/games/switch2/Pokémon Pokopia [0400A3A01EE4C000] [v1.0.0].nup", b"nup");
+        fs.add_file("/games/switch2/Mario Kart World [0400C3F00006E000] v1.0.2.NUP", b"nup");
+        let games = scan_library(&fs, "/games", false);
+        assert_eq!(games.len(), 2);
+        assert!(games.iter().all(|g| g.format == GameFormat::Nup && g.status == GameStatus::NeedsExtract));
     }
 
     #[test]

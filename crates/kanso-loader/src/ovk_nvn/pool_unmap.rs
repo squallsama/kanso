@@ -37,7 +37,13 @@ pub(crate) fn live_pools_in<'a>(
         let hi = lo.saturating_add(p.size as u64);
         if lo < end && addr < hi {
             count += 1;
-            first.get_or_insert(PoolHit { key: p.key_obj, cpu: lo, size: p.size as u64, gpu: p.gpu_base, flags: p.flags });
+            first.get_or_insert(PoolHit {
+                key: p.key_obj,
+                cpu: lo,
+                size: p.size as u64,
+                gpu: p.gpu_base,
+                flags: p.flags,
+            });
         }
     }
     (count, first)
@@ -55,7 +61,14 @@ mod tests {
     use super::*;
 
     fn pool(cpu: usize, size: usize, in_use: bool) -> OuncePool {
-        OuncePool { in_use, key_obj: cpu as u64 + 1, cpu: cpu as *mut u8, size, gpu_base: 0x1_0000_0000, ..OuncePool::default() }
+        OuncePool {
+            in_use,
+            key_obj: cpu as u64 + 1,
+            cpu: cpu as *mut u8,
+            size,
+            gpu_base: 0x1_0000_0000,
+            ..OuncePool::default()
+        }
     }
 
     #[test]

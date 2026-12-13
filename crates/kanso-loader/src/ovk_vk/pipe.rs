@@ -472,7 +472,16 @@ pub(crate) fn compute_pipe_extra_state(topo: u32, st: &OvkReplayState) -> (bool,
                 | VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY
                 | VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY
         );
-    let depth_bias_enable = st.depth_bias_factor != 0.0 || st.depth_bias_units != 0.0 || st.depth_bias_clamp != 0.0;
+    let poly_mode = ovk_unpack32(st.poly, 3, 2);
+    let poly_offset_enables = ovk_unpack32(st.poly, 5, 3);
+    let poly_offset_bit = match poly_mode {
+        0 => 1u32,
+        1 => 2u32,
+        _ => 4u32,
+    };
+    let poly_offset_enabled = (poly_offset_enables & poly_offset_bit) != 0;
+    let depth_bias_enable = poly_offset_enabled
+        && (st.depth_bias_factor != 0.0 || st.depth_bias_units != 0.0 || st.depth_bias_clamp != 0.0);
     let extra_flags = (st.rasterizer_discard as u32)
         | ((st.depth_clamp as u32) << 1)
         | ((prim_restart_effective as u32) << 2)
@@ -499,11 +508,35 @@ impl Hasher for PipeFnvHasher {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x1000_0000_01B3);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h ^ w).wrapping_mul(0x1000_0000_01B3);
+        }
+        for &b in chunks.remainder() {
+            h = (h ^ (b as u64)).wrapping_mul(0x1000_0000_01B3);
         }
         self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x1000_0000_01B3);
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0 ^ (i as u32 as u64)).wrapping_mul(0x1000_0000_01B3);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(0x1000_0000_01B3);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x1000_0000_01B3);
     }
 }
 
@@ -596,10 +629,46 @@ pub(crate) unsafe fn get_or_create_gfx_pipe_locked(
     let fs_hash = fs_ref.map_or([0u8; 8], |f| f.hash);
     let gs_ref = if !gs.is_null() && (*gs).module != VK_NULL_HANDLE { Some(&*gs) } else { None };
 
-    let (dev, pipe_cache, empty_dsl, dcc_enabled, depth_mode, flip_y, remap_ndc_z) = {
+    let topo = nvn_mode_to_vk_topo(mode);
+    let (prim_restart_effective, depth_bias_enable, extra_flags, depth_bias_bits) = compute_pipe_extra_state(topo, st);
+    let mut c1_hash = 0u64;
+    for c in 1..OVK_MAX_COLOR_TARGETS {
+        c1_hash ^= st.blend[c].rotate_left(((c * 17) & 63) as u32);
+    }
+
+    let (dev, pipe_cache, empty_dsl, dcc_enabled, depth_mode, flip_y, remap_ndc_z, flip_wind, key) = {
         let vk = OVK_VK.lock();
         if vk.dev.is_null() {
             return None;
+        }
+        let flip_wind = vk.cfg.pack.flip_y ^ console_rows;
+        let key = OvkPipeKey {
+            rp,
+            vs_hash: vs_ref.hash,
+            gs_hash: gs_ref.map_or([0; 8], |g| g.hash),
+            fs_hash,
+            has_gs: gs_ref.is_some(),
+            has_fs: fs_ref.is_some(),
+            num_colors: num_colors as u32,
+            topo,
+            blend_val: st.blend[0],
+            color_val: st.color_state,
+            chmask_val: st.chmask,
+            poly_val: st.poly,
+            depth_val: st.depth_state,
+            vtx_attrib_count: st.num_attribs,
+            vtx_attribs: st.attribs,
+            vtx_stream_count: st.num_streams,
+            vtx_streams: st.streams,
+            flip_wind,
+            depth_mode: vk.depth_mode,
+            c1_hash,
+            extra_flags,
+            depth_bias_bits,
+        };
+        let key_hash = hash_pipe_key(&key);
+        if let Some(hit) = lookup_gfx_pipe(&vk.pipelines, &vk.pipeline_buckets, &key, key_hash) {
+            return Some(hit);
         }
         (
             vk.dev,
@@ -609,55 +678,14 @@ pub(crate) unsafe fn get_or_create_gfx_pipe_locked(
             vk.depth_mode,
             vk.cfg.pack.flip_y,
             vk.cfg.pack.remap_ndc_z,
+            flip_wind,
+            (key, key_hash),
         )
     };
-
-    // A draw that keeps the console's rows (`kanso_vk::origin::console_rows`) has a viewport of the other
-    // direction: Vulkan then sees the other winding, so the front face turns with it.
-    let flip_wind = flip_y ^ console_rows;
-    let topo = nvn_mode_to_vk_topo(mode);
+    let _ = flip_y;
+    let (key, key_hash) = key;
     let dm = if depth_mode == 1 { DepthMode::NearIsZero } else { DepthMode::MinusOneToOne };
     let neg_one_to_one = compute_neg_one_to_one(dcc_enabled, dm, remap_ndc_z);
-    let (prim_restart_effective, depth_bias_enable, extra_flags, depth_bias_bits) = compute_pipe_extra_state(topo, st);
-
-    let key = OvkPipeKey {
-        rp,
-        vs_hash: vs_ref.hash,
-        gs_hash: gs_ref.map_or([0; 8], |g| g.hash),
-        fs_hash,
-        has_gs: gs_ref.is_some(),
-        has_fs: fs_ref.is_some(),
-        num_colors: num_colors as u32,
-        topo,
-        blend_val: st.blend[0],
-        color_val: st.color_state,
-        chmask_val: st.chmask,
-        poly_val: st.poly,
-        depth_val: st.depth_state,
-        vtx_attrib_count: st.num_attribs,
-        vtx_attribs: st.attribs,
-        vtx_stream_count: st.num_streams,
-        vtx_streams: st.streams,
-        flip_wind,
-        depth_mode,
-        c1_hash: {
-            let mut h = 0u64;
-            for c in 1..OVK_MAX_COLOR_TARGETS {
-                h ^= st.blend[c].rotate_left(((c * 17) & 63) as u32);
-            }
-            h
-        },
-        extra_flags,
-        depth_bias_bits,
-    };
-
-    let key_hash = hash_pipe_key(&key);
-    {
-        let vk = OVK_VK.lock();
-        if let Some(hit) = lookup_gfx_pipe(&vk.pipelines, &vk.pipeline_buckets, &key, key_hash) {
-            return Some(hit);
-        }
-    }
 
     let vs_dsl = if vs_ref.dsl != VK_NULL_HANDLE { vs_ref.dsl } else { empty_dsl };
     // Without a fragment shader set 1 stays in the layout (empty), so that the geometry stage keeps set 2.
@@ -795,9 +823,9 @@ pub(crate) unsafe fn get_or_create_gfx_pipe_locked(
         cullMode: nvn_cull_mode_to_vk(cull_mode),
         frontFace: compute_front_face(front_face_bit, flip_wind) as u32,
         depthBiasEnable: if depth_bias_enable { VK_TRUE } else { VK_FALSE },
-        depthBiasConstantFactor: st.depth_bias_units,
-        depthBiasClamp: st.depth_bias_clamp,
-        depthBiasSlopeFactor: st.depth_bias_factor,
+        depthBiasConstantFactor: if depth_bias_enable { st.depth_bias_units } else { 0.0 },
+        depthBiasClamp: if depth_bias_enable { st.depth_bias_clamp } else { 0.0 },
+        depthBiasSlopeFactor: if depth_bias_enable { st.depth_bias_factor } else { 0.0 },
         lineWidth: 1.0,
     };
     let ms = VkPipelineMultisampleStateCreateInfo {
@@ -980,7 +1008,36 @@ pub(crate) unsafe fn get_or_create_sampler(p: &NvnSamplerParams) -> VkSampler {
         return dummy_sampler;
     }
 
-    let sci = VkSamplerCreateInfo {
+    let sci = sampler_create_info(p);
+    let guard = kanso_shims_tls_enter();
+    let mut smp = VK_NULL_HANDLE;
+    let rc = vkCreateSampler(dev, &sci, null(), &mut smp);
+    if rc != VK_SUCCESS || smp == VK_NULL_HANDLE {
+        kanso_shims_tls_exit(guard);
+        return dummy_sampler;
+    }
+    OVK_VK.lock().samplers.push(CachedSampler { params: *p, sampler: smp });
+    kanso_shims_tls_exit(guard);
+    smp
+}
+
+/// A depth fetch reads the red component. NVN can specify [1, 0, 0, 0] for the far
+/// plane; Vulkan's standard palette represents it with white for a depth-only view.
+fn depth_border_variant(p: &NvnSamplerParams) -> Option<NvnSamplerParams> {
+    let clamps = [p.wrap_s, p.wrap_t, p.wrap_r]
+        .into_iter()
+        .any(|w| nvn_wrap_to_vk(w) == crate::vk_ffi::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    (clamps && p.border[0] == 1.0 && p.border != [1.0; 4]).then_some(NvnSamplerParams { border: [1.0; 4], ..*p })
+}
+
+pub(crate) unsafe fn samplers_for_slot(p: &NvnSamplerParams) -> (VkSampler, VkSampler) {
+    let sampler = get_or_create_sampler(p);
+    let depth = depth_border_variant(p).map_or(VK_NULL_HANDLE, |d| get_or_create_sampler(&d));
+    (sampler, depth)
+}
+
+fn sampler_create_info(p: &NvnSamplerParams) -> VkSamplerCreateInfo {
+    VkSamplerCreateInfo {
         sType: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         pNext: null(),
         flags: 0,
@@ -1001,20 +1058,13 @@ pub(crate) unsafe fn get_or_create_sampler(p: &NvnSamplerParams) -> VkSampler {
         compareOp: nvn_compare_func_to_vk(p.compare_func as u32),
         minLod: p.lod_min,
         maxLod: if p.lod_max > p.lod_min { p.lod_max } else { 16.0 },
-        borderColor: 0,
+        borderColor: match p.border {
+            [1.0, 1.0, 1.0, 1.0] => crate::vk_ffi::VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+            [0.0, 0.0, 0.0, 1.0] => crate::vk_ffi::VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+            _ => crate::vk_ffi::VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        },
         unnormalizedCoordinates: VK_FALSE,
-    };
-
-    let guard = kanso_shims_tls_enter();
-    let mut smp = VK_NULL_HANDLE;
-    let rc = vkCreateSampler(dev, &sci, null(), &mut smp);
-    if rc != VK_SUCCESS || smp == VK_NULL_HANDLE {
-        kanso_shims_tls_exit(guard);
-        return dummy_sampler;
     }
-    OVK_VK.lock().samplers.push(CachedSampler { params: *p, sampler: smp });
-    kanso_shims_tls_exit(guard);
-    smp
 }
 
 pub(crate) unsafe fn destroy_pipe_caches_locked() {
@@ -1086,6 +1136,29 @@ mod tests {
     };
 
     #[test]
+    fn smash_shadow_moments_keep_the_requested_white_border() {
+        let p = NvnSamplerParams {
+            min_filter: 5,
+            mag_filter: 1,
+            wrap_s: 5,
+            wrap_t: 5,
+            wrap_r: 5,
+            border: [1.0; 4],
+            ..Default::default()
+        };
+        let info = sampler_create_info(&p);
+        assert_eq!(info.addressModeU, crate::vk_ffi::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+        assert_eq!(info.borderColor, crate::vk_ffi::VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+        assert!(depth_border_variant(&p).is_none());
+        let depth = NvnSamplerParams { min_filter: 2, mag_filter: 0, border: [1.0, 0.0, 0.0, 0.0], ..p };
+        let far = depth_border_variant(&depth).unwrap();
+        assert_eq!(sampler_create_info(&far).borderColor, crate::vk_ffi::VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+        assert_eq!(sampler_create_info(&depth).borderColor, crate::vk_ffi::VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+        let black = NvnSamplerParams { border: [0.0, 0.0, 0.0, 1.0], ..p };
+        assert_eq!(sampler_create_info(&black).borderColor, crate::vk_ffi::VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+    }
+
+    #[test]
     fn gfx_dynamic_states_leave_out_depth_bounds_without_the_feature() {
         // The host has no device, so the depth bounds test is not available.
         let (states, n) = gfx_dynamic_states();
@@ -1109,6 +1182,7 @@ mod tests {
         st.prim_restart = true;
         st.rasterizer_discard = true;
         st.depth_clamp = true;
+        st.poly |= 4 << 5;
         st.depth_bias_factor = 1.5;
         st.depth_bias_units = 2.0;
         st.depth_bias_clamp = 0.25;
@@ -1135,6 +1209,47 @@ mod tests {
             assert!(db);
             assert_eq!(flags, 0b1011);
         }
+    }
+
+    #[test]
+    fn pipe_extra_state_depth_bias_requires_polygon_offset_enable() {
+        let mut st = OvkReplayState::new();
+        st.depth_bias_units = 999999.0;
+
+        // Default poly (0x14 = FILL, offset_enables=0) and 0x16 (FILL, offset_enables=0) disable bias.
+        for poly in [st.poly, 0x16u32] {
+            st.poly = poly;
+            let (_, db, flags, bits) = compute_pipe_extra_state(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &st);
+            assert!(!db);
+            assert_eq!(flags & 0b1000, 0);
+            assert_eq!(bits, [0; 3]);
+        }
+
+        // Enabling polygon offset (0xf6 = FILL, offset_enables=7) activates bias.
+        st.poly = 0xf6;
+        let (_, db, flags, bits) = compute_pipe_extra_state(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &st);
+        assert!(db);
+        assert_ne!(flags & 0b1000, 0);
+        assert_eq!(bits, [0, 999999.0f32.to_bits(), 0]);
+
+        // Mode-specific gating: POINT (0)->bit 0 (1), LINE (1)->bit 1 (2), FILL (2)->bit 2 (4).
+        for (mode, req_bit) in [(0u32, 1u32), (1, 2), (2, 4)] {
+            for enables in 0..8u32 {
+                st.poly = (mode << 3) | (enables << 5);
+                let (_, db, _, _) = compute_pipe_extra_state(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &st);
+                assert_eq!(db, (enables & req_bit) != 0, "mode={mode} enables={enables}");
+            }
+        }
+
+        // Zero factor/units/clamp with offset_enables=7 keeps depth_bias disabled.
+        st.poly = 0xf6;
+        st.depth_bias_factor = 0.0;
+        st.depth_bias_units = 0.0;
+        st.depth_bias_clamp = 0.0;
+        let (_, db, flags, bits) = compute_pipe_extra_state(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, &st);
+        assert!(!db);
+        assert_eq!(flags & 0b1000, 0);
+        assert_eq!(bits, [0; 3]);
     }
 
     #[test]

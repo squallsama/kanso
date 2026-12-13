@@ -38,6 +38,33 @@ enum TransferDir {
     Swizzle,
 }
 
+/// The four 16-byte segments of a GOB row are at 0, 32, 256 and 288 relative
+/// to its first byte. Across GOBs only the block offset changes. Compute the
+/// slice and row terms once, including for a band starting mid-GOB.
+pub(crate) fn deswizzle_row(geom: &OvkLevelGeom, y: u32, z: u32, storage: &[u8], row: &mut [u8]) -> bool {
+    let Some(start) = tegra_block_linear_off(geom, 0, y, z).and_then(|n| geom.base_offset.checked_add(n)) else {
+        return false;
+    };
+    let step = 512usize << (geom.tile_h + geom.tile_d);
+    let (full, tail) = row.as_chunks_mut::<64>();
+    let mut off = start;
+    for dst in full {
+        let Some(src) = storage.get(off..).and_then(|s| s.get(..304)) else { return false };
+        dst[..16].copy_from_slice(&src[..16]);
+        dst[16..32].copy_from_slice(&src[32..48]);
+        dst[32..48].copy_from_slice(&src[256..272]);
+        dst[48..].copy_from_slice(&src[288..304]);
+        off = off.saturating_add(step);
+    }
+    for (dst, delta) in tail.chunks_mut(16).zip([0, 32, 256, 288]) {
+        let Some(src) = storage.get(off.saturating_add(delta)..).and_then(|s| s.get(..dst.len())) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+    }
+    true
+}
+
 fn transfer_surface(
     block_buf_len: usize,
     lin_buf_len: usize,
@@ -74,6 +101,13 @@ fn transfer_surface(
             else {
                 return false;
             };
+            if matches!(dir, TransferDir::Deswizzle) {
+                let row = &mut dst[lin_row..lin_row + geom.row_bytes as usize];
+                if !deswizzle_row(geom, y, z, src, row) {
+                    return false;
+                }
+                continue;
+            }
             let mut x = 0u32;
             while x.checked_add(16).is_some_and(|nx| nx <= geom.row_bytes) {
                 let Some(blk_off) = tegra_block_linear_off(geom, x, y, z).and_then(|o| geom.base_offset.checked_add(o))
@@ -89,11 +123,7 @@ fn transfer_surface(
                 let Some(lin_end) = lin_off.checked_add(16) else {
                     return false;
                 };
-                let (s_range, d_range) = match dir {
-                    TransferDir::Deswizzle => (blk_off..blk_end, lin_off..lin_end),
-                    TransferDir::Swizzle => (lin_off..lin_end, blk_off..blk_end),
-                };
-                let (Some(s_slice), Some(d_slice)) = (src.get(s_range), dst.get_mut(d_range)) else {
+                let (Some(s_slice), Some(d_slice)) = (src.get(lin_off..lin_end), dst.get_mut(blk_off..blk_end)) else {
                     return false;
                 };
                 d_slice.copy_from_slice(s_slice);
@@ -107,11 +137,7 @@ fn transfer_surface(
                 let Some(lin_off) = lin_row.checked_add(x as usize) else {
                     return false;
                 };
-                let (s_idx, d_idx) = match dir {
-                    TransferDir::Deswizzle => (blk_off, lin_off),
-                    TransferDir::Swizzle => (lin_off, blk_off),
-                };
-                let (Some(&b), Some(out)) = (src.get(s_idx), dst.get_mut(d_idx)) else {
+                let (Some(&b), Some(out)) = (src.get(lin_off), dst.get_mut(blk_off)) else {
                     return false;
                 };
                 *out = b;
@@ -183,10 +209,14 @@ impl LevelRegion {
     }
 
     /// The number of bytes that rows of `pitch` bytes and slices of `slice_pitch` bytes need for this region
-    /// (the last row has only the bytes of the region).
+    /// (the last row has only the bytes of the region). Reject overlapping strides
+    /// before either the guest pool or the Vulkan staging buffer is touched.
     pub fn linear_len(&self, pitch: usize, slice_pitch: usize) -> Option<usize> {
         if self.bytes == 0 || self.rows == 0 || self.slices == 0 {
             return Some(0);
+        }
+        if pitch < self.bytes as usize || (self.slices > 1 && slice_pitch < pitch.checked_mul(self.rows as usize)?) {
+            return None;
         }
         (self.slices as usize - 1)
             .checked_mul(slice_pitch)?
@@ -208,11 +238,12 @@ pub fn pack_region(region: &LevelRegion, src: &[u8], pitch: usize, slice_pitch: 
     let (Some(need), Some(out)) = (region.linear_len(pitch, slice_pitch), region.packed_len()) else {
         return false;
     };
-    if pitch < bytes || (region.slices > 1 && slice_pitch < pitch.saturating_mul(rows)) {
-        return false;
-    }
     if src.len() < need || dst.len() < out {
         return false;
+    }
+    if need == out {
+        dst[..out].copy_from_slice(&src[..out]);
+        return true;
     }
     let mut at = 0;
     for s in 0..region.slices as usize {
@@ -245,8 +276,6 @@ pub fn swizzle_region_tegra(
         || !inside(region.x, region.bytes, geom.row_bytes)
         || !inside(region.y, region.rows, geom.rows)
         || !inside(region.z, region.slices, geom.slices)
-        || pitch < region.bytes as usize
-        || (region.rows as usize).checked_mul(pitch).is_none_or(|v| slice_pitch < v)
         || region.linear_len(pitch, slice_pitch).is_none_or(|need| src.len() < need)
     {
         return false;
@@ -254,16 +283,22 @@ pub fn swizzle_region_tegra(
     for z in 0..region.slices {
         for y in 0..region.rows {
             let row = z as usize * slice_pitch + y as usize * pitch;
-            for x in 0..region.bytes {
+            let mut x = 0;
+            while x < region.bytes {
+                // Within a 16-byte GOB segment the mapping is contiguous. A region
+                // may begin or end part-way through one, even for compressed textures.
+                let n = (16 - (region.x + x) % 16).min(region.bytes - x);
                 let Some(off) = tegra_block_linear_off(geom, region.x + x, region.y + y, region.z + z)
                     .and_then(|o| geom.base_offset.checked_add(o))
                 else {
                     return false;
                 };
-                let (Some(&b), Some(out)) = (src.get(row + x as usize), storage.get_mut(off)) else {
+                let Some(out) = storage.get_mut(off..).and_then(|s| s.get_mut(..n as usize)) else {
                     return false;
                 };
-                *out = b;
+                let start = row + x as usize;
+                out.copy_from_slice(&src[start..start + n as usize]);
+                x += n;
             }
         }
     }

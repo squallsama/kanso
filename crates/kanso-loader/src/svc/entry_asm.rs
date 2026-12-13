@@ -3,6 +3,10 @@
 use core::ffi::c_void;
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+// Kanso's own stacks (the SVC stacks below, `kanso_nvk_stack`, the nvdrv service stack) keep the caller's sp in their
+// top 16 bytes, and the caller's x19..x28 are stored on the caller's stack before the switch. Unity's collector pauses
+// a thread and scans its stack from the sp that `GetThreadContext3` gives: `svc::gc_context` reports the caller's sp
+// for a thread on one of these stacks, and the scan from there finds the saved registers.
 core::arch::global_asm!(
     r#"
     .set OWN_STACKS, 32
@@ -110,7 +114,7 @@ kanso_own_fallbacks:
     .global kanso_svc_entry
     .type kanso_svc_entry, %function
 kanso_svc_entry:
-    sub sp, sp, #176
+    sub sp, sp, #256
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -123,6 +127,11 @@ kanso_svc_entry:
     stp x29, x30, [sp, #144]
     mrs x9, nzcv
     stp x16, x9, [sp, #160]
+    stp x19, x20, [sp, #176]
+    stp x21, x22, [sp, #192]
+    stp x23, x24, [sp, #208]
+    stp x25, x26, [sp, #224]
+    stp x27, x28, [sp, #240]
     mov x0, sp
     mov w1, w16
     OWN_STACK {dispatch}
@@ -156,7 +165,7 @@ kanso_svc_entry:
     ldp x14, x15, [sp, #112]
     ldp x17, x18, [sp, #128]
     ldp x29, x30, [sp, #144]
-    add sp, sp, #176
+    add sp, sp, #256
     ret
 
     .balign 8
@@ -185,6 +194,12 @@ kanso_nvk_stack_top:
 kanso_call_on_big_stack:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    sub sp, sp, #80
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
     mov x9, x0
     mov x0, x1
     adrp x10, kanso_nvk_stack_top
@@ -195,6 +210,7 @@ kanso_call_on_big_stack:
     blr x9
     ldr x11, [sp], #16
     mov sp, x11
+    add sp, sp, #80
     ldp x29, x30, [sp], #16
     ret
     "#,

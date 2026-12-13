@@ -1,5 +1,5 @@
 use kanso_vk::spv::{SPV_EXEC_FRAGMENT, SPV_EXEC_GEOMETRY, SPV_EXEC_VERTEX, SPV_MAGIC};
-use kanso_vk::spv_vs_outputs::init_vertex_vec4_outputs;
+use kanso_vk::spv_vs_outputs::{init_vertex_vec4_outputs, strip_single_viewport_output};
 
 const OP_MEMORY_MODEL: u32 = 14;
 const OP_ENTRY_POINT: u32 = 15;
@@ -30,6 +30,48 @@ fn inst(op: u32, operands: &[u32]) -> Vec<u32> {
     let mut w = vec![((operands.len() as u32 + 1) << 16) | op];
     w.extend_from_slice(operands);
     w
+}
+
+#[test]
+fn viewport_output_is_removed_without_rewriting_matching_literals() {
+    let mut words = vec![SPV_MAGIC, 0x0001_0500, 0, 50, 0];
+    let viewport = 43;
+    words.extend(inst(OP_CAPABILITY, &[1]));
+    words.extend(inst(OP_CAPABILITY, &[57]));
+    words.extend(inst(OP_MEMORY_MODEL, &[0, 1]));
+    words.extend(inst(OP_ENTRY_POINT, &[SPV_EXEC_VERTEX, 1, u32::from_le_bytes(*b"main"), 0, 12, viewport, 14]));
+    words.extend(inst(5, &[viewport, 0x76]));
+    words.extend(inst(OP_DECORATE, &[viewport, DEC_BUILT_IN, 10]));
+    words.extend(inst(OP_VARIABLE, &[9, viewport, SC_OUTPUT]));
+    words.extend(inst(OP_FUNCTION, &[2, 1, 0, 3]));
+    words.extend(inst(OP_LABEL, &[4]));
+    words.extend(inst(12, &[5, 6, 7, 43, 8, 10, 11]));
+    words.extend(inst(OP_STORE, &[viewport, 13]));
+    words.extend(inst(OP_STORE, &[12, 6]));
+    words.extend(inst(OP_RETURN, &[]));
+    words.extend(inst(OP_FUNCTION_END, &[]));
+
+    // nxkit 0.18.4 uses ShaderViewportIndex instead of MultiViewport.
+    // The Kanso pipeline still binds one viewport and does not need either.
+    let mut current = words.clone();
+    current[8] = 70;
+    assert!(strip_single_viewport_output(&mut current));
+
+    for extra in [inst(OP_CAPABILITY, &[70]), inst(61, &[5, 8, viewport]), vec![0]] {
+        let mut other = words.clone();
+        other.splice(7..7, extra);
+        let original = other.clone();
+        assert!(!strip_single_viewport_output(&mut other));
+        assert_eq!(original, other);
+    }
+
+    assert!(strip_single_viewport_output(&mut words));
+    assert_eq!(words, current);
+    assert_eq!(&find_op(&words, OP_ENTRY_POINT as u16)[0].1[5..], &[12, 14]);
+    assert_eq!(find_op(&words, 12)[0].1[4], 43);
+    assert_eq!(find_op(&words, OP_STORE as u16).len(), 1);
+    assert_eq!(find_op(&words, OP_STORE as u16)[0].1[1], 12);
+    assert!(!strip_single_viewport_output(&mut words));
 }
 
 fn find_op(words: &[u32], op: u16) -> Vec<(usize, Vec<u32>)> {

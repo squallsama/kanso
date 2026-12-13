@@ -608,11 +608,15 @@ impl Linker {
         weak_hit
     }
 
-    /// Builds a single export lookup index across all loaded modules (`STB_GLOBAL` overrides `STB_WEAK`,
-    /// first module wins ties) so linking hundreds of thousands of relocations avoids repeated hash walks.
-    fn build_export_index(&self) -> BTreeMap<&str, (usize, bool)> {
+    /// At boot index all exports. For an added module only its exports can change
+    /// earlier relocations; rebuilding the entire index stalls the game under SHIM.
+    fn build_export_index(&self, pass: Pass) -> BTreeMap<&str, (usize, bool)> {
         let mut exports: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
-        for m in &self.modules {
+        let modules = match pass {
+            Pass::All => &self.modules[..],
+            Pass::Added(i) => self.modules.get(i).map(core::slice::from_ref).unwrap_or_default(),
+        };
+        for m in modules {
             if m.symtab == 0 || m.strtab == 0 {
                 continue;
             }
@@ -688,7 +692,10 @@ impl Linker {
             unresolved_sample: Vec::new(),
         };
 
-        let exports = self.build_export_index();
+        let exports = self.build_export_index(pass);
+        // Cache only the names actually referenced in this pass. No borrowed
+        // name or address may survive unloading and remapping an NRO.
+        let mut resolved_names = BTreeMap::new();
         let mod_total = self.modules.len();
         let mut next_tick = 32_768usize;
 
@@ -769,11 +776,22 @@ impl Linker {
                             } else if let Some((st_name, st_info, st_shndx, st_val)) = m.sym_entry(sym_idx) {
                                 let name_opt = m.sym_name(st_name);
                                 if let Some(name) = name_opt {
+                                    if !full && !exports.contains_key(name) {
+                                        continue;
+                                    }
+                                    let export = match pass {
+                                        Pass::All => exports.get(name).map(|&(addr, _)| addr),
+                                        // Preserve first-definition and global-over-weak precedence
+                                        // even if the added module also defines this symbol.
+                                        Pass::Added(_) => {
+                                            *resolved_names.entry(name).or_insert_with(|| self.find_module_symbol(name))
+                                        }
+                                    };
                                     let wrapper = self.wrappers.get(name);
                                     let binding = bind(
                                         self.shims.get(name).copied(),
                                         wrapper.map(|&(w, _)| w),
-                                        exports.get(name).map(|&(addr, _)| addr),
+                                        export,
                                         st_shndx == 0,
                                     );
                                     let (sym_addr, is_shim) = match binding {
@@ -1128,6 +1146,36 @@ mod tests {
         assert_eq!(rd64(&main, 0xA08), 0xDEAD_BEEF_1234);
         // Original sdk symbol remains inspectable directly if shim wants to forward.
         assert_eq!(linker.find_module_symbol("_ZN2nn2fs8MountRomEPKcPvm"), Some(sdk_base + 0x900));
+    }
+
+    #[test]
+    fn added_module_indexes_only_its_exports_and_can_import_from_earlier_modules() {
+        let mut main = build_dyn_module_bytes("main_export", Some("late_export"));
+        let mut ro = build_dyn_module_bytes("late_export", Some("main_export"));
+        let mut linker = Linker::new();
+        let a = main.as_mut_ptr() as usize;
+        let b = ro.as_mut_ptr() as usize;
+        linker.add_module(unsafe { ElfModule::parse("main", a, main.len()).unwrap() });
+        linker.add_module(unsafe { ElfModule::parse("ro", b, ro.len()).unwrap() });
+        assert_eq!(linker.build_export_index(Pass::Added(1)).len(), 1);
+        let report = unsafe { linker.link_added_module(1) };
+        assert_eq!(report.unresolved_count, 0);
+        assert_eq!(rd64(&ro, 0xA08), a as u64 + 0x900);
+        assert_eq!(rd64(&main, 0xA08), b as u64 + 0x900);
+    }
+
+    #[test]
+    fn late_export_does_not_replace_an_earlier_strong_definition() {
+        let mut main = build_dyn_module_bytes("first", Some("same"));
+        let mut early = build_dyn_module_bytes("same", None);
+        let mut late = build_dyn_module_bytes("same", None);
+        let mut linker = Linker::new();
+        for bytes in [&mut main, &mut early, &mut late] {
+            linker.add_module(unsafe { ElfModule::parse("module", bytes.as_mut_ptr() as usize, bytes.len()).unwrap() });
+        }
+        main[0xA08..0xA10].copy_from_slice(&1234u64.to_le_bytes());
+        unsafe { linker.link_added_module(2) };
+        assert_eq!(rd64(&main, 0xA08), 1234);
     }
 
     #[test]

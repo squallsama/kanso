@@ -222,6 +222,76 @@ fn a_binding_record_names_the_table_of_its_texture_and_its_separate_sampler() {
 }
 
 #[test]
+fn legacy_smash_normal_shader_reads_index_pairs_before_vertex_positions() {
+    use kanso_vk::spv::fix_legacy_adjacency_slots;
+    let key = 0x38f5_7392_f72e_39eau64.to_be_bytes();
+    let ssbo = |binding: u32, slot: i32| {
+        let mut bytes = [0; 24];
+        bytes[4..8].copy_from_slice(&binding.to_le_bytes());
+        bytes[8] = 1;
+        bytes[16..20].copy_from_slice(&slot.to_le_bytes());
+        ShaderBindingRecord::parse_24b(&bytes, 0).unwrap()
+    };
+    let old = [ssbo(4, 0), ssbo(5, 1)];
+    let mut records = old;
+    fix_legacy_adjacency_slots([0; 8], &mut records);
+    assert_eq!(records, old);
+    fix_legacy_adjacency_slots(key, &mut records);
+    // These are the ranges bound by the game in the two captured draws.
+    let sizes = [562688, 168804];
+    assert_eq!(sizes[records[0].nvn_slot as usize], 168804);
+    assert_eq!(sizes[records[1].nvn_slot as usize], 562688);
+    fix_legacy_adjacency_slots(key, &mut records);
+    assert_eq!(records, [ssbo(4, 1), ssbo(5, 0)]);
+    let mut writable = old;
+    writable[1].writable = 1;
+    let mut untouched = writable;
+    fix_legacy_adjacency_slots(key, &mut untouched);
+    assert_eq!(untouched, writable);
+}
+
+#[test]
+fn octopath_legacy_light_shader_uses_the_shadow_sampler_only_for_the_cube() {
+    use kanso_vk::spv::resolve_texture_bindings;
+
+    // Binding 4 of Octopath II's light pass reads separate texture 0 with comparison
+    // sampler 1. Bindings 2 and 3 read different textures with regular sampler 0.
+    let mut words = vec![SPV_MAGIC, 0x10500, 0, 32, 0];
+    let mut records = Vec::new();
+    for (binding, texture, name) in [
+        (2u32, 132i32, "fp_t_cb196610_10568062"),
+        (3, 131, "fp_t_cb196610_10568060"),
+        (4, 128, "fp_t_cb196610_1057005A"),
+    ] {
+        let id = binding + 12;
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.resize((bytes.len() + 1).next_multiple_of(4), 0);
+        words.extend([((2 + bytes.len() as u32 / 4) << 16) | 5, id]);
+        words.extend(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes));
+        let mut record = [0u8; 24];
+        record[4..8].copy_from_slice(&binding.to_le_bytes());
+        record[8] = 4;
+        record[16..20].copy_from_slice(&texture.to_le_bytes());
+        records.push(ShaderBindingRecord::parse_24b(&record, 1).unwrap());
+    }
+    for binding in (2..=4).rev() {
+        let id = binding + 12;
+        words.extend([(4 << 16) | 71, id, 34, 1, (4 << 16) | 71, id, 33, binding]);
+    }
+    for id in 14..=16 {
+        words.extend([(4 << 16) | 59, 10, id, 0]);
+    }
+    let mut mismatched = records.clone();
+    mismatched[0].set = 0;
+    mismatched[1].nvn_slot = 129;
+    mismatched[2].sampler_slot = 6;
+    resolve_texture_bindings(&words, &mut mismatched);
+    assert_eq!(mismatched.iter().map(|b| b.sampler_slot).collect::<Vec<_>>(), [-1, -1, 6]);
+    resolve_texture_bindings(&words, &mut records);
+    assert_eq!(records.iter().map(|b| b.sampler_slot).collect::<Vec<_>>(), [0, 0, 1]);
+}
+
+#[test]
 fn regression_slab_free_u64_max_and_spv_wc1_entry_point() {
     let mut alloc = SlabAllocator::<u32>::new();
     let SlabAllocPlan::NeedNewSlab { slab_idx, size, cap, dedicated, .. } =

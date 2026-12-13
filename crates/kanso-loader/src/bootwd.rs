@@ -56,11 +56,11 @@ const INFO_THREAD_TICK_COUNT: u32 = 25;
 
 /// Horizon `ThreadContext` (`svcGetThreadContext3`), 0x320 bytes.
 #[repr(C)]
-struct ThreadContext {
+pub(crate) struct ThreadContext {
     x: [u64; 29],
     fp: u64,
     lr: u64,
-    sp: u64,
+    pub(crate) sp: u64,
     pc: u64,
     psr: u32,
     _pad: u32,
@@ -91,7 +91,7 @@ pub(crate) unsafe fn set_thread_activity(handle: u32, paused: bool) -> u32 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-unsafe fn get_thread_context3(out: *mut ThreadContext, handle: u32) -> u32 {
+pub(crate) unsafe fn get_thread_context3(out: *mut ThreadContext, handle: u32) -> u32 {
     let rc: u64;
     core::arch::asm!("svc 0x33", inout("x0") out as u64 => rc, in("x1") u64::from(handle),
         clobber_abi("C"));
@@ -115,7 +115,7 @@ fn pause_section() -> gate::WatchdogSection {
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
-unsafe fn get_thread_context3(_out: *mut ThreadContext, _handle: u32) -> u32 {
+pub(crate) unsafe fn get_thread_context3(_out: *mut ThreadContext, _handle: u32) -> u32 {
     1
 }
 
@@ -609,7 +609,7 @@ unsafe extern "C" fn heartbeat(_arg: *mut c_void) {
         let waits = crate::shims::core::shim_lock_waits();
         crate::shims::core::log_raw(format_args!(
             "[hb] {t_ms}ms shim_owner=0x{owner:x} depth={depth} presents={} waits={} wait_ms={} waiting={} | {}",
-            crate::ovk_vk::present::present_count(),
+            crate::ovk_vk::total_presents(),
             waits.0,
             waits.1 * 1000 / freq,
             waits.2,

@@ -40,6 +40,31 @@ use crate::vk_ffi::{
     VK_SUBOPTIMAL_KHR, VK_SUCCESS, VK_TIMEOUT, VK_TRUE,
 };
 
+#[derive(Clone, Copy, Default)]
+struct FramePacing {
+    over_20ms: u32,
+    over_50ms: u32,
+    captures: u32,
+    worst_frame: u32,
+    worst_dt: u64,
+    worst_compile: u64,
+    worst_capture: bool,
+}
+
+impl FramePacing {
+    fn observe(&mut self, frame: u32, dt: u64, compile: u64, capture: bool) {
+        self.over_20ms += u32::from(dt > 20_000);
+        self.over_50ms += u32::from(dt > 50_000);
+        self.captures += u32::from(capture);
+        if dt > self.worst_dt {
+            self.worst_frame = frame;
+            self.worst_dt = dt;
+            self.worst_compile = compile;
+            self.worst_capture = capture;
+        }
+    }
+}
+
 struct PresentSync {
     ready: bool,
     slot: usize,
@@ -52,7 +77,8 @@ struct PresentSync {
     fps_last_tick: u64,
     fps_win_frames: u32,
     hud_win_frames: u32,
-    fps_max_dt_us: u64,
+    last_compile_us: u64,
+    pacing: FramePacing,
     pres_us_sum: u64,
     acq_us_sum: u64,
     startup_toast: bool,
@@ -74,7 +100,16 @@ impl PresentSync {
             fps_last_tick: 0,
             fps_win_frames: 0,
             hud_win_frames: 0,
-            fps_max_dt_us: 0,
+            last_compile_us: 0,
+            pacing: FramePacing {
+                over_20ms: 0,
+                over_50ms: 0,
+                captures: 0,
+                worst_frame: 0,
+                worst_dt: 0,
+                worst_compile: 0,
+                worst_capture: false,
+            },
             pres_us_sum: 0,
             acq_us_sum: 0,
             startup_toast: false,
@@ -144,6 +179,30 @@ unsafe fn ensure_present_sync() -> bool {
     true
 }
 
+// BMP rows are bottom-up and padded to four bytes. Batch them to avoid an
+// SD filesystem request per scanline while the presenter is blocked.
+fn bmp_rows(src: &[u8], width: usize, bgra: bool, batch: &mut [u8], mut emit: impl FnMut(&[u8]) -> bool) -> bool {
+    let stride = (width * 3 + 3) & !3;
+    let mut used = 0;
+    for input in src.rchunks_exact(width * 4) {
+        let row = &mut batch[used..used + stride];
+        for (dst, pixel) in row.chunks_exact_mut(3).zip(input.chunks_exact(4)) {
+            dst[0] = if bgra { pixel[0] } else { pixel[2] };
+            dst[1] = pixel[1];
+            dst[2] = if bgra { pixel[2] } else { pixel[0] };
+        }
+        row[width * 3..].fill(0);
+        used += stride;
+        if batch.len() - used < stride {
+            if !emit(&batch[..used]) {
+                return false;
+            }
+            used = 0;
+        }
+    }
+    used == 0 || emit(&batch[..used])
+}
+
 pub(crate) unsafe fn write_bmp24_locked(
     tmp_path: &[u8],
     final_path: &[u8],
@@ -175,26 +234,10 @@ pub(crate) unsafe fn write_bmp24_locked(
     if fd < 0 {
         return false;
     }
-    let mut row = vec![0u8; row_stride];
-    let mut ok = write(fd, hdr.as_ptr() as *const c_void, hdr.len()) == hdr.len() as isize;
-    for y in (0..h as usize).rev() {
-        if !ok {
-            break;
-        }
-        let src_row = rgba.add(y * (w as usize) * 4);
-        for x in 0..w as usize {
-            let p = src_row.add(x * 4);
-            let b0 = *p;
-            let b1 = *p.add(1);
-            let b2 = *p.add(2);
-            row[x * 3] = if is_bgra { b0 } else { b2 };
-            row[x * 3 + 1] = b1;
-            row[x * 3 + 2] = if is_bgra { b2 } else { b0 };
-        }
-        if write(fd, row.as_ptr() as *const c_void, row_stride) != row_stride as isize {
-            ok = false;
-        }
-    }
+    let mut batch = vec![0u8; pixel_bytes.min(256 * 1024)];
+    let src = core::slice::from_raw_parts(rgba, w as usize * h as usize * 4);
+    let emit = |bytes: &[u8]| write(fd, bytes.as_ptr() as *const c_void, bytes.len()) == bytes.len() as isize;
+    let ok = emit(&hdr) && bmp_rows(src, w as usize, is_bgra, &mut batch, emit);
     if ok {
         let _ = fsync(fd);
     }
@@ -691,17 +734,18 @@ pub(crate) unsafe fn present_frame(win: *mut OunceWindow, tex_idx: i32) {
         let mut hud_vals = None;
         {
             let mut pr = PRES.lock();
-            pr.acq_us_sum = pr.acq_us_sum.saturating_add(acq_us);
-            pr.pres_us_sum = pr.pres_us_sum.saturating_add(pres_us);
+            let total = crate::ovk_vk::pipe_record::TOTALS.compile_us_total.load(Ordering::Relaxed);
+            let compile_us = total.saturating_sub(pr.last_compile_us);
+            pr.last_compile_us = total;
             if pr.fps_win_start == 0 {
                 pr.fps_win_start = now_tick;
                 pr.hud_win_start = now_tick;
                 pr.fps_last_tick = now_tick;
             } else {
                 let dt_us = (now_tick.saturating_sub(pr.fps_last_tick).saturating_mul(1_000_000)) / freq;
-                if dt_us > pr.fps_max_dt_us {
-                    pr.fps_max_dt_us = dt_us;
-                }
+                pr.acq_us_sum = pr.acq_us_sum.saturating_add(acq_us);
+                pr.pres_us_sum = pr.pres_us_sum.saturating_add(pres_us);
+                pr.pacing.observe(hb_count, dt_us, compile_us, cap_saved);
                 pr.fps_last_tick = now_tick;
                 pr.fps_win_frames += 1;
                 pr.hud_win_frames += 1;
@@ -718,26 +762,30 @@ pub(crate) unsafe fn present_frame(win: *mut OunceWindow, tex_idx: i32) {
                     let wf = pr.fps_win_frames.max(1) as f64;
                     let pr_ms = (pr.pres_us_sum as f64) / (1000.0 * wf);
                     let aq_ms = (pr.acq_us_sum as f64) / (1000.0 * wf);
-                    let max_ms = (pr.fps_max_dt_us as f64) / 1000.0;
                     let n = pr.fps_win_frames;
                     pr.pres_us_sum = 0;
                     pr.acq_us_sum = 0;
                     pr.fps_win_start = now_tick;
                     pr.fps_win_frames = 0;
-                    pr.fps_max_dt_us = 0;
-                    perf_log = Some((fps, n, max_ms, pr_ms, aq_ms));
+                    perf_log = Some((fps, n, core::mem::take(&mut pr.pacing), pr_ms, aq_ms));
                 }
             }
         }
         if let Some((hfps, dt_ms)) = hud_vals {
             hud_update(hfps, dt_ms, src_w, src_h, sw_w, sw_h);
         }
-        if let Some((fps, n, max_ms, pr_ms, aq_ms)) = perf_log {
+        if let Some((fps, n, pacing, pr_ms, aq_ms)) = perf_log {
+            let max_ms = pacing.worst_dt as f64 / 1000.0;
             let (ex_us, ex_n) = toast_take_exec_stats();
             let ex_ms = if ex_n > 0 { (ex_us as f64) / (1000.0 * (ex_n as f64)) } else { 0.0 };
             log_rust(format_args!(
                 "[ouncevk] perf: fps={:.1} frames={} dt_max={:.1}ms exec={:.2}ms pres={:.2}ms acq={:.2}ms total={}",
                 fps, n, max_ms, ex_ms, pr_ms, aq_ms, hb_count
+            ));
+            log_rust(format_args!(
+                "[ouncevk] pacing: over20ms={} over50ms={} captures={} worst_frame={} compile_in_interval_us={} captured={}",
+                pacing.over_20ms, pacing.over_50ms, pacing.captures, pacing.worst_frame,
+                pacing.worst_compile, pacing.worst_capture
             ));
             crate::ovk_vk::upload_stats::STATS
                 .report_and_reset(crate::ovk_vk::progress::now_ms(), &mut |a| log_rust(a));
@@ -750,6 +798,35 @@ pub(crate) unsafe fn present_frame(win: *mut OunceWindow, tex_idx: i32) {
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn pacing_keeps_pipeline_time_and_capture_on_the_right_frame() {
+        let mut window = FramePacing::default();
+        window.observe(1519, 323_700, 0, true);
+        window.observe(1654, 1_040_500, 955_000, false);
+        window.observe(1707, 310_000, 200, true);
+        window.observe(1708, 22_900, 0, false);
+        let report = core::mem::take(&mut window);
+        assert_eq!((report.over_20ms, report.over_50ms, report.captures), (4, 3, 2));
+        assert_eq!((report.worst_frame, report.worst_compile, report.worst_capture), (1654, 955_000, false));
+        window.observe(1709, 16_667, 0, false);
+        assert_eq!((window.worst_frame, window.over_20ms, window.captures), (1709, 0, 0));
+    }
+
+    #[test]
+    fn bmp_batches_preserve_orientation_padding_and_partial_tail() {
+        let pixels = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0];
+        let mut blocks = vec![];
+        assert!(bmp_rows(&pixels, 1, false, &mut [255; 10], |bytes| {
+            blocks.push(bytes.to_vec());
+            true
+        }));
+        assert_eq!(blocks, [vec![9, 8, 7, 0, 6, 5, 4, 0], vec![3, 2, 1, 0]]);
+        assert!(!bmp_rows(&pixels, 1, true, &mut [255; 4], |bytes| {
+            assert_eq!(bytes, [7, 8, 9, 0]);
+            false
+        }));
+    }
 
     std::thread_local! {
         static MOCK_STATUS: Cell<VkResult> = const { Cell::new(VK_NOT_READY) };

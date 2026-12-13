@@ -26,7 +26,7 @@ use crate::ovk_nvn::{ovk_cpu_ptr_range, ovk_find_texture, OVK_VK};
 use crate::ovk_types::{OunceTexture, OvkSubmitCtx, PendingCounterReport};
 use crate::ovk_vk::core::{
     alloc_upload_sc_locked, begin_work_cmd_locked, ensure_cap_buffer_locked, find_pool_range_for_gpu,
-    flush_work_cmd_locked, init_resources, invalidate_slice_cache, invalidate_slice_cache_range,
+    flush_work_cmd_locked, init_resources, invalidate_buffer_range, invalidate_slice_cache,
     invalidate_static_buf_range, is_res_ready, pool_mark_dirty_pages, submit_work_cmd_sync_locked,
     submit_work_slot_async_locked, upload_buf_handle, upload_ptr_base, work_acquire_slot_unlocked, work_lock,
     work_unlock, DEVICE_LOST,
@@ -1059,8 +1059,7 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
                         crate::ovk_vk::draw::GPU_WRITTEN_SSBOS_LEN
                             .store(vk.gpu_written_ssbos.len() as u32, Ordering::Relaxed);
                     }
-                    invalidate_slice_cache_range(*dst_addr, *size as usize);
-                    invalidate_static_buf_range(*dst_addr, sz);
+                    invalidate_buffer_range(*dst_addr, sz);
                 }
             }
         }
@@ -1098,8 +1097,7 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
                     crate::ovk_vk::draw::GPU_WRITTEN_SSBOS_LEN
                         .store(vk.gpu_written_ssbos.len() as u32, Ordering::Relaxed);
                 }
-                invalidate_slice_cache_range(*addr, sz);
-                invalidate_static_buf_range(*addr, sz);
+                invalidate_buffer_range(*addr, sz);
             }
         }
         OvkCmd::UpdateUbo { dst_addr, size, data } => {
@@ -1121,8 +1119,7 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
                 if let Some((pool, poff, _)) = find_pool_range_for_gpu(*dst_addr) {
                     pool_mark_dirty_pages(pool, poff, sz);
                 }
-                invalidate_slice_cache_range(*dst_addr, sz);
-                invalidate_static_buf_range(*dst_addr, sz);
+                invalidate_buffer_range(*dst_addr, sz);
             }
         }
         OvkCmd::ClearTex { tex, reg, mip_level, is_int, rgba, u32_val } => {
@@ -1301,6 +1298,40 @@ unsafe fn replay_one_cmd_locked(sc: &mut OvkSubmitCtx, st: &mut OvkReplayState, 
     }
 }
 
+unsafe fn replay_ubo_updates(cmds: &[OvkCmd], start_addr: u64) -> usize {
+    let mut avail = 0usize;
+    let dp = ovk_cpu_ptr_range(start_addr, &mut avail) as *mut u8;
+    if dp.is_null() || avail == 0 {
+        return 1;
+    }
+    let mut written = 0usize;
+    let mut consumed = 0usize;
+    for c in cmds {
+        let OvkCmd::UpdateUbo { dst_addr, size, data } = c else {
+            break;
+        };
+        let sz = (*size as usize).min(data.len());
+        if *dst_addr != start_addr.wrapping_add(written as u64) || sz == 0 || written + sz > avail {
+            break;
+        }
+        core::ptr::copy_nonoverlapping(data.as_ptr(), dp.add(written), sz);
+        written += sz;
+        consumed += 1;
+    }
+    if written > 0 {
+        {
+            let mut vk = OVK_VK.lock();
+            crate::ovk_vk::shader_writes::invalidate_gpu_written(&mut vk.gpu_written_ssbos, start_addr, written as u64);
+            crate::ovk_vk::draw::GPU_WRITTEN_SSBOS_LEN.store(vk.gpu_written_ssbos.len() as u32, Ordering::Relaxed);
+        }
+        if let Some((pool, poff, _)) = find_pool_range_for_gpu(start_addr) {
+            pool_mark_dirty_pages(pool, poff, written);
+        }
+        invalidate_buffer_range(start_addr, written);
+    }
+    consumed.max(1)
+}
+
 pub(crate) unsafe fn execute_cmdbufs(handles: &[u64]) {
     let active = OVK_VK.lock().active;
     if !active || DEVICE_LOST.load(core::sync::atomic::Ordering::Acquire) || handles.is_empty() {
@@ -1322,10 +1353,40 @@ pub(crate) unsafe fn execute_cmdbufs(handles: &[u64]) {
         }
     }
 
-    let (dev, desc_pool, mut replay_state) = {
+    let (
+        dev,
+        desc_pool,
+        empty_dsl,
+        dummy_buf,
+        support_buf,
+        dummy_view,
+        dummy_sampler,
+        dummy_storage_view,
+        dummy_texel_view,
+        min_ssbo_align,
+        window_origin_mode,
+        flip_y,
+        has_robust_buffer_access2,
+        mut replay_state,
+    ) = {
         let mut vk = OVK_VK.lock();
         let st = vk.replay.take().unwrap_or_else(new_boxed_replay_state);
-        (vk.dev, vk.slots[slot].desc_pool, st)
+        (
+            vk.dev,
+            vk.slots[slot].desc_pool,
+            vk.empty_dsl,
+            vk.dummy_buf,
+            vk.support_buf,
+            vk.dummy_view,
+            vk.dummy_sampler,
+            vk.dummy_storage_view,
+            vk.dummy_texel_view,
+            vk.phys_props.limits.minStorageBufferOffsetAlignment.max(16),
+            vk.window_origin_mode,
+            vk.cfg.pack.flip_y,
+            vk.has_robust_buffer_access2,
+            st,
+        )
     };
     if desc_pool != VK_NULL_HANDLE {
         vkResetDescriptorPool(dev, desc_pool, 0);
@@ -1336,6 +1397,19 @@ pub(crate) unsafe fn execute_cmdbufs(handles: &[u64]) {
     let mut sc = OvkSubmitCtx {
         slot,
         cmd,
+        dev,
+        desc_pool,
+        empty_dsl,
+        dummy_buf,
+        support_buf,
+        dummy_view,
+        dummy_sampler,
+        dummy_storage_view,
+        dummy_texel_view,
+        min_ssbo_align,
+        window_origin_mode,
+        flip_y,
+        has_robust_buffer_access2,
         upload_buf: upload_buf_handle(),
         upload_ptr: upload_ptr_base(),
         ..OvkSubmitCtx::default()
@@ -1350,16 +1424,27 @@ pub(crate) unsafe fn execute_cmdbufs(handles: &[u64]) {
     for &h in handles {
         if let Some(cmds) = resolve_recorded_cmds(h) {
             progress::buffer(cmds.len());
-            for c in cmds.iter() {
+            let mut remaining = cmds.as_ref();
+            while let Some(c) = remaining.first() {
                 progress::command(c.name(), sc.draw_count);
-                if crate::ovk_vk::hang_batch::enabled() {
+                let trace = crate::ovk_vk::hang_batch::enabled();
+                if trace {
                     crate::ovk_vk::hang_batch::note_detail(format_args!("command {}", c.name()));
                 }
                 if dump_passes {
                     crate::ovk_vk::cmd_capture::pass_dump_cmd_locked(&mut sc, &replay_state, c);
                 }
-                replay_one_cmd_locked(&mut sc, &mut *replay_state, c);
-                progress::command_done();
+                let consumed = match c {
+                    OvkCmd::UpdateUbo { dst_addr, .. } if !dump_passes && !trace => {
+                        replay_ubo_updates(remaining, *dst_addr)
+                    }
+                    _ => {
+                        replay_one_cmd_locked(&mut sc, &mut *replay_state, c);
+                        1
+                    }
+                };
+                remaining = &remaining[consumed..];
+                progress::commands_done(consumed);
             }
         }
     }
@@ -1510,6 +1595,39 @@ mod tests {
         r2da.yoffset = 5;
         r2da.zoffset = 3;
         assert_eq!(region_base_layer(4, &r2da), 3);
+    }
+
+    #[test]
+    fn uniform_chunks_stop_at_commands_gaps_and_mapping_boundaries() {
+        let _guard = crate::ovk_nvn::TEST_OVK_VK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x12_3456_0000;
+        let mut cpu = [0u8; 260];
+        let mut cmds = kanso_vk::cmd_ir::chunk_ubo_updates(base, 0, &[1; 144]);
+        cmds.push(OvkCmd::SetRenderEnable { enable: true });
+        cmds.extend(kanso_vk::cmd_ir::iter_ubo_updates(base, 144, &[2; 12]));
+        cmds.extend(kanso_vk::cmd_ir::iter_ubo_updates(base, 192, &[3; 68]));
+        let tables = &crate::ovk_nvn::NVN_TABLES;
+        tables.lock().pools.push(alloc::boxed::Box::new(crate::ovk_types::OuncePool {
+            in_use: true,
+            cpu: cpu.as_mut_ptr(),
+            size: 256,
+            gpu_base: base,
+            ..crate::ovk_types::OuncePool::default()
+        }));
+        let consumed = unsafe {
+            [
+                replay_ubo_updates(&cmds, base),
+                replay_ubo_updates(&cmds[4..], base + 144),
+                replay_ubo_updates(&cmds[5..], base + 192),
+            ]
+        };
+        tables.lock().pools.retain(|p| p.gpu_base != base);
+        assert_eq!(consumed, [3, 1, 1]);
+        assert_eq!(cpu[..144], [1; 144]);
+        assert_eq!(cpu[144..156], [2; 12]);
+        assert_eq!(cpu[156..192], [0; 36]);
+        assert_eq!(cpu[192..256], [3; 64]);
+        assert_eq!(cpu[256..], [0; 4]);
     }
 
     #[test]

@@ -42,14 +42,16 @@ mod imp {
         IPortableDevicePropVariantCollection, IPortableDeviceProperties, IPortableDeviceResources,
         IPortableDeviceValues, PORTABLE_DEVICE_DELETE_NO_RECURSION, PORTABLE_DEVICE_DELETE_WITH_RECURSION,
         PortableDeviceFTM, PortableDeviceKeyCollection, PortableDeviceManager, PortableDevicePropVariantCollection,
-        PortableDeviceValues, WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME,
-        WPD_CLIENT_REVISION, WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_CONTENT_TYPE_GENERIC_FILE,
+        PortableDeviceValues, WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME, WPD_CLIENT_REVISION,
+        WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_CONTENT_TYPE_GENERIC_FILE,
         WPD_DEVICE_OBJECT_ID, WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_OBJECT_CONTENT_TYPE,
         WPD_OBJECT_FORMAT, WPD_OBJECT_FORMAT_UNSPECIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME,
         WPD_OBJECT_PARENT_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
     };
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-    use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
         IStream, STGC_DEFAULT, STGM_READ, STREAM_SEEK_SET,
@@ -143,8 +145,7 @@ mod imp {
 
             let mut raw_ids = vec![PWSTR::null(); count as usize];
             let mut got = count;
-            mgr.GetDevices(raw_ids.as_mut_ptr(), &mut got)
-                .map_err(|e| format!("WPD GetDevices list failed: {e}"))?;
+            mgr.GetDevices(raw_ids.as_mut_ptr(), &mut got).map_err(|e| format!("WPD GetDevices list failed: {e}"))?;
             let take = (got as usize).min(raw_ids.len());
             let mut out = Vec::with_capacity(take);
             for p in raw_ids.into_iter().take(take) {
@@ -217,11 +218,8 @@ mod imp {
         }
 
         unsafe fn enum_child_ids(content: &IPortableDeviceContent, parent_id: PCWSTR) -> Result<Vec<String>, String> {
-            let enum_objs = unsafe {
-                content
-                    .EnumObjects(0, parent_id, None)
-                    .map_err(|e| format!("WPD EnumObjects failed: {e}"))?
-            };
+            let enum_objs =
+                unsafe { content.EnumObjects(0, parent_id, None).map_err(|e| format!("WPD EnumObjects failed: {e}"))? };
             let mut ids = Vec::new();
             let mut batch = [PWSTR::null(); 64];
             loop {
@@ -283,11 +281,8 @@ mod imp {
                 }
             }
 
-            let chosen = if !storages.is_empty() {
-                pick_sd_storage_id(&storages)
-            } else {
-                pick_sd_storage_id(&fallback)
-            };
+            let chosen =
+                if !storages.is_empty() { pick_sd_storage_id(&storages) } else { pick_sd_storage_id(&fallback) };
             chosen.ok_or_else(|| String::from("Switch 2 WPD SD card storage not found"))
         }
 
@@ -345,8 +340,7 @@ mod imp {
                         }
                         let size = vals.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE).unwrap_or(0);
                         let ctype = vals.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).unwrap_or(GUID::zeroed());
-                        let is_dir =
-                            ctype == WPD_CONTENT_TYPE_FOLDER || ctype == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
+                        let is_dir = ctype == WPD_CONTENT_TYPE_FOLDER || ctype == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
                         map.insert(name.clone(), WpdEntry { id: child_id, name, is_dir, size });
                     }
                 }
@@ -358,12 +352,7 @@ mod imp {
         fn resolve_entry(&mut self, sd_path: &str) -> Result<Option<WpdEntry>, String> {
             let norm = normalize_sd_path(sd_path);
             if norm == "/" {
-                return Ok(Some(WpdEntry {
-                    id: self.root_id.clone(),
-                    name: String::from("/"),
-                    is_dir: true,
-                    size: 0,
-                }));
+                return Ok(Some(WpdEntry { id: self.root_id.clone(), name: String::from("/"), is_dir: true, size: 0 }));
             }
             let mut cur_id = self.root_id.clone();
             let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
@@ -421,9 +410,8 @@ mod imp {
         fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, String> {
             ensure_com()?;
             unsafe {
-                let vals: IPortableDeviceValues =
-                    CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|e| format!("WPD PortableDeviceValues failed: {e}"))?;
+                let vals: IPortableDeviceValues = CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("WPD PortableDeviceValues failed: {e}"))?;
                 let wide_parent = to_wide(parent_id);
                 let wide_name = to_wide(name);
                 vals.SetStringValue(&WPD_OBJECT_PARENT_ID, PCWSTR(wide_parent.as_ptr()))
@@ -602,9 +590,7 @@ mod imp {
                     while left > 0 {
                         let want = (left as usize).min(skip_buf.len()) as u32;
                         let mut cb_read = 0u32;
-                        let hr = unsafe {
-                            stream.Read(skip_buf.as_mut_ptr() as *mut c_void, want, Some(&mut cb_read))
-                        };
+                        let hr = unsafe { stream.Read(skip_buf.as_mut_ptr() as *mut c_void, want, Some(&mut cb_read)) };
                         if hr.is_err() {
                             return Err(format!("WPD Seek/Read {sd_path} failed: {hr}"));
                         }
@@ -616,11 +602,7 @@ mod imp {
                 }
             }
 
-            let target = if info.size > 0 {
-                len.min(usize::try_from(info.size - offset).unwrap_or(len))
-            } else {
-                len
-            };
+            let target = if info.size > 0 { len.min(usize::try_from(info.size - offset).unwrap_or(len)) } else { len };
             let mut out = Vec::with_capacity(target);
             let mut buf = vec![0u8; target.min(chunk_sz)];
             while out.len() < target {
@@ -680,9 +662,8 @@ mod imp {
             }
 
             let (stream, chunk_sz) = unsafe {
-                let vals: IPortableDeviceValues =
-                    CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
-                        .map_err(|e| format!("WPD PortableDeviceValues failed: {e}"))?;
+                let vals: IPortableDeviceValues = CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("WPD PortableDeviceValues failed: {e}"))?;
                 let wide_parent = to_wide(&parent_id);
                 let wide_name = to_wide(name);
                 vals.SetStringValue(&WPD_OBJECT_PARENT_ID, PCWSTR(wide_parent.as_ptr()))
@@ -777,10 +758,8 @@ mod tests {
         ];
         assert_eq!(pick_switch_pnp_id(&ids).as_deref(), Some(r"\\?\USB#VID_057E&PID_201D#SERIAL01"));
 
-        let fallback = vec![
-            String::from(r"\\?\usb#vid_1234&pid_5678#00"),
-            String::from(r"\\?\usb#vid_057e&pid_3000#99"),
-        ];
+        let fallback =
+            vec![String::from(r"\\?\usb#vid_1234&pid_5678#00"), String::from(r"\\?\usb#vid_057e&pid_3000#99")];
         assert_eq!(pick_switch_pnp_id(&fallback).as_deref(), Some(r"\\?\usb#vid_057e&pid_3000#99"));
 
         assert_eq!(pick_switch_pnp_id(&[String::from(r"\\?\usb#vid_1234&pid_5678#00")]), None);
@@ -788,16 +767,11 @@ mod tests {
 
     #[test]
     fn pick_sd_storage_id_prefers_s10001_or_sd_name() {
-        let s = vec![
-            (String::from("s20001"), String::from("NAND")),
-            (String::from("s10001"), String::from("MicroSD")),
-        ];
+        let s = vec![(String::from("s20001"), String::from("NAND")), (String::from("s10001"), String::from("MicroSD"))];
         assert_eq!(pick_sd_storage_id(&s).as_deref(), Some("s10001"));
 
-        let by_name = vec![
-            (String::from("stor0"), String::from("Internal")),
-            (String::from("stor1"), String::from("SD Card")),
-        ];
+        let by_name =
+            vec![(String::from("stor0"), String::from("Internal")), (String::from("stor1"), String::from("SD Card"))];
         assert_eq!(pick_sd_storage_id(&by_name).as_deref(), Some("stor1"));
 
         let first_only = vec![(String::from("storA"), String::from("Main"))];

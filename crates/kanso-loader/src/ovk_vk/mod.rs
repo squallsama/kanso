@@ -32,6 +32,12 @@ pub mod uniform_space;
 pub mod upload_stats;
 pub mod upscale;
 
+/// Shared progress counter for the watchdog and test runner. Vulkan passthrough
+/// does not increment the NVN translator's counter.
+pub(crate) fn total_presents() -> u32 {
+    present::present_count().saturating_add(pass_present::pass_present_count())
+}
+
 /// # Safety
 /// Must be called after NVN dispatch / hook tables are initialized or during valid NVN lifecycle calls.
 pub unsafe fn ovk_vk_ensure_nvn_device() -> bool {

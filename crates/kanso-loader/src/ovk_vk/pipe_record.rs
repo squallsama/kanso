@@ -298,15 +298,32 @@ pub unsafe fn snapshot() -> SnapshotResult {
 }
 
 /// Last snapshot before a run ends (test mode): like [`snapshot`], but the pipeline cache is saved
-/// whenever a pipeline was created since the last save, also right after a save. Never waits for
-/// the SHIM lock: `Busy` means nothing was written. It does wait for the table locks (OVK_VK,
+/// whenever a pipeline was created since the last save. Allow up to 100 ms of backoff for a
+/// busy SHIM lock. It does wait for the table locks (OVK_VK,
 /// the toast lock): a thread that is stuck while it holds one of them without SHIM stops the
 /// caller too, so the test mode must write its result before it calls this.
 ///
 /// # Safety
 /// As [`snapshot`].
 pub unsafe fn snapshot_final() -> SnapshotResult {
-    snapshot_with(true)
+    retry_final(
+        || snapshot_with(true),
+        || {
+            crate::ffi_switch::svcSleepThread(5_000_000);
+        },
+    )
+}
+
+fn retry_final(mut save: impl FnMut() -> SnapshotResult, mut pause: impl FnMut()) -> SnapshotResult {
+    // A transient busy lock at the final frame should not lose all pipelines
+    // compiled since the last periodic save. Never repeat a failed SD write.
+    for _ in 0..20 {
+        match save() {
+            SnapshotResult::Busy => pause(),
+            result => return result,
+        }
+    }
+    save()
 }
 
 unsafe fn snapshot_with(force: bool) -> SnapshotResult {
@@ -326,6 +343,19 @@ unsafe fn snapshot_with(force: bool) -> SnapshotResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_snapshot_retries_contention_but_not_a_failed_write() {
+        use SnapshotResult::*;
+        let mut attempts = [Busy, Busy, Done].into_iter();
+        let mut sleeps = 0;
+        assert!(matches!(retry_final(|| attempts.next().unwrap(), || sleeps += 1), Done));
+        assert_eq!(sleeps, 2);
+        assert!(matches!(retry_final(|| Failed, || panic!("retry on SD error")), Failed));
+        let mut sleeps = 0;
+        assert!(matches!(retry_final(|| Busy, || sleeps += 1), Busy));
+        assert!(sleeps > 0 && sleeps <= 20);
+    }
 
     #[test]
     fn a_dropped_draw_names_its_reason() {

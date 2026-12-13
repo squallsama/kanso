@@ -21,6 +21,7 @@ use crate::shims::core::{kanso_shims_force_log, kanso_shims_log};
 pub(crate) mod arb_trace;
 pub mod entry_asm;
 pub(crate) mod events;
+pub(crate) mod gc_context;
 pub mod ipc;
 pub(crate) mod last_svc;
 pub(crate) mod stand_in;
@@ -1095,7 +1096,14 @@ unsafe fn dispatch_arms(r: *mut u64, n: u32, is_switch2: bool, verbose_on: bool)
             ));
             1
         }
-        svc_id::GET_THREAD_CONTEXT3 => 0,
+        // The collector scans the stack from the sp it reads: a thread on a Kanso stack is reported at the game's sp.
+        svc_id::GET_THREAD_CONTEXT3 => {
+            *r = u64::from(gc_context::get_context_for_game(
+                *r as usize as *mut crate::bootwd::ThreadContext,
+                *r.add(1) as u32,
+            ));
+            1
+        }
 
         _ => 0,
     }
@@ -1173,14 +1181,16 @@ mod tests {
             assert_eq!(regs[1], 0);
 
             // Unity GC SVCs log first hit via SVC_COUNTS. SetThreadActivity goes through the watchdog's gate (the
-            // host stub of the kernel call answers 1); GetThreadContext3 passes through (return 0) to the kernel.
+            // host stub of the kernel call answers 1); so does GetThreadContext3, which Kanso makes itself to report
+            // the game's sp for a thread on a Kanso stack (`gc_context`).
             regs = [0u64; 20];
             assert_eq!(svc_name_cstr(svc_id::SET_THREAD_ACTIVITY), c"SetThreadActivity");
             assert_eq!(svc_name_cstr(svc_id::GET_THREAD_CONTEXT3), c"GetThreadContext3");
             assert_eq!(kanso_svc_dispatch(regs.as_mut_ptr(), svc_id::SET_THREAD_ACTIVITY), 1);
             assert_eq!(regs[0], 1);
             regs = [0u64; 20];
-            assert_eq!(kanso_svc_dispatch(regs.as_mut_ptr(), svc_id::GET_THREAD_CONTEXT3), 0);
+            assert_eq!(kanso_svc_dispatch(regs.as_mut_ptr(), svc_id::GET_THREAD_CONTEXT3), 1);
+            assert_eq!(regs[0], 1);
             assert_eq!(SVC_COUNTS.count(svc_id::SET_THREAD_ACTIVITY), 1);
             assert_eq!(SVC_COUNTS.count(svc_id::GET_THREAD_CONTEXT3), 1);
 

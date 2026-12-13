@@ -1307,7 +1307,7 @@ unsafe extern "C" fn ovk_nvnSampPoolRegSampler(sp_obj: *mut c_void, id: i32, s: 
     let base = if p.is_null() { 0 } else { (*p).base_slot as usize };
     let slot_idx = base + (id as usize);
     let params = (*s).p;
-    let sampler = crate::ovk_vk::pipe::get_or_create_sampler(&params);
+    let (sampler, depth_sampler) = crate::ovk_vk::pipe::samplers_for_slot(&params);
 
     let guard = kanso_shims_tls_enter();
     {
@@ -1318,6 +1318,7 @@ unsafe extern "C" fn ovk_nvnSampPoolRegSampler(sp_obj: *mut c_void, id: i32, s: 
         if let Some(slot) = tbl.samp_slots.get_mut(slot_idx) {
             slot.params = params;
             slot.sampler = sampler;
+            slot.depth_sampler = depth_sampler;
             slot.has_sampler = true;
         }
     }

@@ -1,4 +1,4 @@
-//! Initializes generic `vec4` vertex-shader outputs to `(0.0, 0.0, 0.0, 1.0)`.
+//! Vertex output fixes for the single-viewport Vulkan renderer.
 //!
 //! Switch 1's Maxwell hardware initializes vertex-attribute outputs to `(0, 0, 0, 1)`, so NVN shaders often
 //! omit stores to `.xyz` (for `0.0`) or `.w` (for `1.0`). In Vulkan/SPIR-V, unwritten components of a
@@ -40,6 +40,98 @@ const FLAG_IN_INTERFACE: u8 = 1 << 1;
 const FLAG_HAS_LOCATION: u8 = 1 << 2;
 const FLAG_HAS_BUILTIN: u8 = 1 << 3;
 const FLAG_HAS_COMPONENT: u8 = 1 << 4;
+
+/// Old packs emit MultiViewport instead of ShaderViewportIndex (VUID 04405).
+/// The single-viewport renderer needs neither capability for a standalone,
+/// write-only vertex output. Leave modules with additional viewport features alone.
+pub fn strip_single_viewport_output(words: &mut Vec<u32>) -> bool {
+    const OP_CAPABILITY: u16 = 17;
+    const OP_EXT_INST: u16 = 12;
+    const OP_NAME: u16 = 5;
+    const OP_MEMBER_DECORATE: u16 = 72;
+    const VIEWPORT_INDEX: u32 = 10;
+    const MULTI_VIEWPORT: u32 = 57;
+    const SHADER_VIEWPORT_INDEX: u32 = 70;
+    const SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
+
+    if words.len() < 5 || words[0] != SPV_MAGIC {
+        return false;
+    }
+    let mut pos = 5;
+    let mut entry = None;
+    let mut output = None;
+    let mut remove = Vec::new();
+    let mut declared = false;
+    let mut viewport_cap = false;
+    while pos < words.len() {
+        let n = (words[pos] >> 16) as usize;
+        if n == 0 || n > words.len() - pos {
+            return false;
+        }
+        let args = &words[pos + 1..pos + n];
+        match (words[pos] as u16, args) {
+            (OP_CAPABILITY, [SHADER_VIEWPORT_INDEX_LAYER_EXT]) => return false,
+            (OP_CAPABILITY, [MULTI_VIEWPORT | SHADER_VIEWPORT_INDEX]) => {
+                if viewport_cap {
+                    return false;
+                }
+                viewport_cap = true;
+            }
+            (SPV_OP_ENTRY_POINT, [SPV_EXEC_VERTEX, _, name_and_ids @ ..]) if entry.is_none() && viewport_cap => {
+                let Some(end) = name_and_ids.iter().position(|x| x.to_le_bytes().contains(&0)) else {
+                    return false;
+                };
+                entry = Some((pos, pos + 4 + end..pos + n));
+            }
+            (SPV_OP_ENTRY_POINT, _) | (OP_MEMBER_DECORATE, [_, _, DEC_BUILT_IN, VIEWPORT_INDEX]) => return false,
+            (SPV_OP_DECORATE, [id, DEC_BUILT_IN, VIEWPORT_INDEX]) => {
+                if *id == 0 || *id >= words[3] || output.replace(*id).is_some() {
+                    return false;
+                }
+            }
+            (OP_FUNCTION, _) if output.is_none() => return false,
+            (SPV_OP_VARIABLE, [_, id, SC_OUTPUT]) if Some(*id) == output => declared = true,
+            _ => {}
+        }
+        pos += n;
+    }
+    let (Some(id), Some((entry_pos, ids)), true) = (output, entry, declared) else {
+        return false;
+    };
+    let Some(interface) = ids.into_iter().find(|&i| words[i] == id) else {
+        return false;
+    };
+
+    // Validate every use before changing the module. Numeric literals and debug strings
+    // may contain the same word as the ID; do not rewrite them.
+    pos = 5;
+    while pos < words.len() {
+        let n = (words[pos] >> 16) as usize;
+        let args = &words[pos + 1..pos + n];
+        match (words[pos] as u16, args) {
+            (OP_CAPABILITY, [MULTI_VIEWPORT | SHADER_VIEWPORT_INDEX]) => remove.push(pos..pos + n),
+            (SPV_OP_ENTRY_POINT, _) => remove.push(interface..interface + 1),
+            (OP_NAME | SPV_OP_DECORATE | OP_STORE, [target, ..]) if *target == id => remove.push(pos..pos + n),
+            (SPV_OP_VARIABLE, [_, target, SC_OUTPUT]) if *target == id => remove.push(pos..pos + n),
+            (OP_NAME | OP_MEMBER_DECORATE | SPV_OP_DECORATE | OP_CONSTANT, _) => {}
+            // The instruction number (e.g. GLSL FClamp = 43) is a literal, not an operand ID.
+            (OP_EXT_INST, [_, _, _, _, operands @ ..]) if !operands.contains(&id) => {}
+            _ if args.contains(&id) => return false,
+            _ => {}
+        }
+        pos += n;
+    }
+    words[entry_pos] -= 1 << 16;
+    let (mut src, mut dst) = (0, 0);
+    for range in remove {
+        words.copy_within(src..range.start, dst);
+        dst += range.start - src;
+        src = range.end;
+    }
+    words.copy_within(src.., dst);
+    words.truncate(dst + words.len() - src);
+    true
+}
 
 fn parse_vertex_entry_point(words: &[u32], pos: usize, wc: usize, flags: &mut [u8]) -> Option<u32> {
     if wc < 4 || words.get(pos + 1).copied() != Some(SPV_EXEC_VERTEX) {

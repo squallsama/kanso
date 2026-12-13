@@ -7,7 +7,7 @@ use core::ops::Range;
 
 use kanso_abi::OvkLevelGeom;
 
-use crate::swizzle::{tegra_block_linear_off, LevelRegion};
+use crate::swizzle::{deswizzle_row, LevelRegion};
 
 /// The most bytes one band gets. Small against the share of one frame, so a large level does not make the
 /// staging buffer send its commands after each band.
@@ -127,23 +127,9 @@ pub fn deswizzle_band_tegra(
     for z in 0..band.slices {
         for y in 0..band.rows {
             let row = (z as usize * band.rows as usize + y as usize) * pitch;
-            let mut x = 0u32;
-            while x < geom.row_bytes {
-                // A run of 16 bytes is one piece in the block-linear layout.
-                let n = if geom.row_bytes - x >= 16 { 16 } else { 1 };
-                let Some(off) = tegra_block_linear_off(geom, x, band.y + y, band.z + z)
-                    .and_then(|o| geom.base_offset.checked_add(o))
-                else {
-                    return false;
-                };
-                let at = row + x as usize;
-                let (Some(src), Some(dst)) =
-                    (off.checked_add(n).and_then(|end| storage.get(off..end)), linear.get_mut(at..at + n))
-                else {
-                    return false;
-                };
-                dst.copy_from_slice(src);
-                x += n as u32;
+            let dst = &mut linear[row..row + geom.row_bytes as usize];
+            if !deswizzle_row(geom, band.y + y, band.z + z, storage, dst) {
+                return false;
             }
         }
     }

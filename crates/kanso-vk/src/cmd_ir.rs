@@ -410,18 +410,17 @@ impl OvkCmd {
 
 /// Splits an inline `nvnCommandBufferUpdateUniformBuffer` payload into `<= 64`-byte `UpdateUbo` IR cmds.
 pub fn chunk_ubo_updates(buf_addr: u64, offset: i64, data: &[u8]) -> Vec<OvkCmd> {
-    let mut cmds = Vec::new();
-    if offset < 0 || data.is_empty() {
-        return cmds;
-    }
+    iter_ubo_updates(buf_addr, offset, data).collect()
+}
+
+/// Record directly into a command buffer without allocating a temporary command list per update.
+pub fn iter_ubo_updates(buf_addr: u64, offset: i64, data: &[u8]) -> impl Iterator<Item = OvkCmd> + '_ {
     let base = buf_addr.wrapping_add(offset as u64);
-    let mut done = 0usize;
-    while done < data.len() {
-        let chunk_len = (data.len() - done).min(OVK_UBO_UPDATE_CHUNK_BYTES);
+    let data = if offset < 0 { &[] } else { data };
+    data.chunks(OVK_UBO_UPDATE_CHUNK_BYTES).enumerate().map(move |(i, chunk)| {
         let mut buf = [0u8; OVK_UBO_UPDATE_CHUNK_BYTES];
-        buf[..chunk_len].copy_from_slice(&data[done..done + chunk_len]);
-        cmds.push(OvkCmd::UpdateUbo { dst_addr: base.wrapping_add(done as u64), size: chunk_len as u32, data: buf });
-        done += chunk_len;
-    }
-    cmds
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let dst_addr = base.wrapping_add((i * OVK_UBO_UPDATE_CHUNK_BYTES) as u64);
+        OvkCmd::UpdateUbo { dst_addr, size: chunk.len() as u32, data: buf }
+    })
 }

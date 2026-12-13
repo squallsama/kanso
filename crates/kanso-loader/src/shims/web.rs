@@ -92,10 +92,7 @@ unsafe extern "C" fn shim_web_ShowOfflineHtmlPage(out: *mut u8, arg: *const u8) 
 
 unsafe extern "C" fn shim_web_ShowApplicationLegalInformationPage(out: *mut u8, arg: *const u8) -> u32 {
     let path = arg_tlv_text(arg, TLV_DOCUMENT_PATH);
-    log_rust(format_args!(
-        "[web] ShowApplicationLegalInformationPage path=\"{}\" -> closed",
-        path
-    ));
+    log_rust(format_args!("[web] ShowApplicationLegalInformationPage path=\"{}\" -> closed", path));
     write_offline_return(out);
     0
 }

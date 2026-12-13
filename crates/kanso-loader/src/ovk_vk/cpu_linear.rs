@@ -25,6 +25,8 @@ use crate::shims::core::log_rust_locked;
 
 /// The parts the storage of a texture is checked in, one per frame.
 pub(crate) const PARTS: usize = 16;
+const IDLE_BACKOFF_FRAMES: u16 = 64;
+const IDLE_STRIDE: u32 = 4;
 
 /// Experiment switch (`sdmc:/kanso/no_cpu_linear`): no check and no new upload of CPU-written linear textures.
 /// New glyphs then do not show. Super Smash Bros. Ultimate ends 1.5 to 3.5 s after the glyph cache changed at the
@@ -73,6 +75,11 @@ pub(crate) unsafe fn mark_if_cpu_changed_locked(t: *mut OunceTexture, frame: u32
         return false;
     };
     tex.cpu_sum_frame = Some(frame);
+    if tex.cpu_sum_idle >= IDLE_BACKOFF_FRAMES
+        && (frame.wrapping_add((tex.key_obj >> 6) as u32) & (IDLE_STRIDE - 1)) != 0
+    {
+        return false;
+    }
     let Some(sums) = tex.cpu_sums else {
         return false;
     };
@@ -91,8 +98,10 @@ pub(crate) unsafe fn mark_if_cpu_changed_locked(t: *mut OunceTexture, frame: u32
         ));
     }
     if sums[i] == sum {
+        tex.cpu_sum_idle = tex.cpu_sum_idle.saturating_add(1);
         return false;
     }
+    tex.cpu_sum_idle = 0;
     tex.content_dirty = true;
     tex.dirty_by = crate::ovk_vk::upload_stats::Reason::CpuLinear as u8;
     if CHANGES_LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -127,6 +136,7 @@ pub(crate) unsafe fn note_upload_locked(t: *mut OunceTexture, frame: u32) {
         }
         tex.cpu_sums = Some(sums);
         tex.cpu_sum_frame = Some(frame);
+        tex.cpu_sum_idle = 0;
     }
 }
 
@@ -207,6 +217,42 @@ mod tests {
         unsafe {
             *pool.cpu = 1;
             assert!(!mark_if_cpu_changed_locked(&mut tex, 1));
+        }
+    }
+
+    #[test]
+    fn adaptive_idle_backoff_skips_unchanged_checks_after_64_frames_and_resets_on_change() {
+        let mut storage = alloc::vec![0u8; 2048 * 64];
+        let mut pool = OuncePool::default();
+        let mut tex = glyph_cache(&mut storage, &mut pool);
+        let t: *mut OunceTexture = &mut tex;
+        unsafe {
+            (*t).content_dirty = false;
+            note_upload_locked(t, 1);
+            for frame in 2..(2 + IDLE_BACKOFF_FRAMES as u32) {
+                assert!(!mark_if_cpu_changed_locked(t, frame));
+            }
+            assert_eq!((*t).cpu_sum_idle, IDLE_BACKOFF_FRAMES);
+            let before_next = (*t).cpu_sum_next;
+            let mut skipped = 0u32;
+            let mut ran = 0u32;
+            for offset in 0..8u32 {
+                let frame = 200 + offset;
+                let prev = (*t).cpu_sum_next;
+                assert!(!mark_if_cpu_changed_locked(t, frame));
+                if (*t).cpu_sum_next == prev {
+                    skipped += 1;
+                } else {
+                    ran += 1;
+                }
+            }
+            assert_eq!((skipped, ran), (6, 2));
+            assert_ne!((*t).cpu_sum_next, before_next);
+
+            *pool.cpu.add(5) = 0xff;
+            let found = (1000..1000 + PARTS as u32 * IDLE_STRIDE).find(|&f| mark_if_cpu_changed_locked(t, f));
+            assert!(found.is_some());
+            assert_eq!((*t).cpu_sum_idle, 0);
         }
     }
 }

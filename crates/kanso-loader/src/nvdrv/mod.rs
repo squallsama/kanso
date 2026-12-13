@@ -412,6 +412,12 @@ core::arch::global_asm!(
 kanso_nvdrv_call_on_stack:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
+    sub sp, sp, #80
+    stp x19, x20, [sp, #0]
+    stp x21, x22, [sp, #16]
+    stp x23, x24, [sp, #32]
+    stp x25, x26, [sp, #48]
+    stp x27, x28, [sp, #64]
     mov x9, x0
     mov x0, x1
     mov x11, sp
@@ -420,14 +426,28 @@ kanso_nvdrv_call_on_stack:
     blr x9
     ldr x11, [sp], #16
     mov sp, x11
+    add sp, sp, #80
     ldp x29, x30, [sp], #16
     ret
     "#
 );
 
+/// The service stack: start address and size. The caller's sp is kept in its top 16 bytes (see
+/// `svc::gc_context`).
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub(crate) fn service_stack_range() -> (u64, u64) {
+    (core::ptr::addr_of!(SERVICE_STACK) as u64, STACK_SIZE as u64)
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 unsafe extern "C" {
     fn kanso_nvdrv_call_on_stack(func: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void, stack_top: *mut u8);
+}
+
+/// No service stack on the host.
+#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
+pub(crate) fn service_stack_range() -> (u64, u64) {
+    (0, 0)
 }
 
 /// Runs the job on the stack of the service.

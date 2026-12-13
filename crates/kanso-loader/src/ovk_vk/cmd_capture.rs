@@ -431,7 +431,7 @@ unsafe fn capture_if_draws(handles: &[u64], st: &OvkReplayState) {
     for &h in handles {
         // The same lookup as replay makes; a handle it cannot resolve is skipped there too.
         if let Some(cmds) = resolve_recorded_cmds(h) {
-            bufs.push((h, cmds));
+            bufs.push((h, cmds.to_vec()));
         }
     }
     let mut left = BATCHES_LEFT.load(Ordering::Relaxed);
@@ -2634,7 +2634,7 @@ mod tests {
                 slot,
                 RecordedCmdBatch {
                     owner_cb: 0,
-                    cmds: alloc::vec![OvkCmd::SetRenderEnable { enable: true }],
+                    cmds: alloc::sync::Arc::from([OvkCmd::SetRenderEnable { enable: true }]),
                     chunks: Vec::new(),
                 },
             );
@@ -2646,7 +2646,8 @@ mod tests {
 
             // A batch with a draw uses the request up, also when the file cannot be made (the host has no card).
             if let Some(b) = NVN_TABLES.lock().recorded_batches.get_mut(&slot) {
-                b.cmds[0] = OvkCmd::DrawArrays { mode: 4, first: 0, count: 3, base_inst: 0, inst_count: 1 };
+                alloc::sync::Arc::make_mut(&mut b.cmds)[0] =
+                    OvkCmd::DrawArrays { mode: 4, first: 0, count: 3, base_inst: 0, inst_count: 1 };
             }
             before_replay_locked(&[handle], &st);
             assert!(!is_armed());

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use kanso_core::erpt::{describe, error_code, file_name, id_hex, parse_list, LIST_SIZE};
 
 use crate::ffi::{arm_get_tls, r_failed, svcCloseHandle, svcSendSyncRequest, Handle};
-use crate::fs::{sd_create_dir_all, sd_exists, sd_read_file, sd_write_file};
+use crate::fs::{sd_create_dir_all, sd_exists, sd_read_file, sd_remove_file, sd_write_file};
 
 const DIR: &str = "/kanso/reports";
 const INDEX: &str = "/kanso/reports/reports.txt";
@@ -121,8 +121,13 @@ unsafe fn copy_with(r: Handle) -> Result<usize, String> {
         Some(rep) => return Err(alloc::format!("the report list was refused (0x{:x})", rep.result)),
         None => return Err(String::from("the report list could not be asked")),
     }
-    let mut index = sd_read_file(INDEX).unwrap_or_default();
+    let mut index = match sd_read_file(INDEX) {
+        Some(bytes) => bytes,
+        None if !sd_exists(INDEX) => Vec::new(),
+        None => return Err(String::from("could not read reports.txt")),
+    };
     let mut copied = 0usize;
+    let mut incomplete = false;
     let mut buf = vec![0u8; READ_CHUNK];
     for info in parse_list(&list) {
         let path = alloc::format!("{DIR}/{}", file_name(&info));
@@ -130,34 +135,49 @@ unsafe fn copy_with(r: Handle) -> Result<usize, String> {
             continue;
         }
         let Some(rep) = open_object(r, 0) else {
+            incomplete = true;
             break;
         };
         let mut data: Vec<u8> = Vec::new();
+        let mut complete = false;
         if request(rep, 0, &info.id, None).is_some_and(|x| x.result == 0) {
             while data.len() < MAX_REPORT {
                 let Some(x) = request(rep, 1, &[], Some(&mut buf)) else {
                     break;
                 };
                 let got = u32::from_le_bytes([x.data[0], x.data[1], x.data[2], x.data[3]]) as usize;
-                if x.result != 0 || got == 0 {
+                if x.result != 0 || got > buf.len() {
                     break;
                 }
-                data.extend_from_slice(&buf[..got.min(buf.len())]);
+                if got == 0 {
+                    complete = true;
+                    break;
+                }
+                data.extend_from_slice(&buf[..got]);
             }
             let _ = request(rep, 4, &[], None);
         }
         let _ = svcCloseHandle(rep);
-        if data.is_empty() {
+        if data.is_empty() || (!complete && data.len() < MAX_REPORT) {
+            incomplete = true;
             continue;
         }
-        let _ = sd_write_file(&path, &data);
+        if !sd_write_file(&path, &data) {
+            // A short file would make the next import skip this report permanently.
+            let _ = sd_remove_file(&path);
+            incomplete = true;
+            continue;
+        }
         let code = error_code(&data).unwrap_or_else(|| String::from("?"));
         let line = alloc::format!("{} {} {} {}\n", info.time, code, describe(&code), id_hex(&info.id));
         index.extend_from_slice(line.as_bytes());
         copied += 1;
     }
-    if copied > 0 {
-        let _ = sd_write_file(INDEX, &index);
+    if copied > 0 && !sd_write_file(INDEX, &index) {
+        return Err(String::from("could not save reports.txt"));
+    }
+    if incomplete {
+        return Err(alloc::format!("incomplete report import ({copied} copied)"));
     }
     Ok(copied)
 }

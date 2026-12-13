@@ -2,12 +2,12 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
 use kanso_vk::cmd_ir::{
-    chunk_ubo_updates, decode_rec_handle, make_rec_handle, map_nvn_stage_slot, OvkCmd, OVK_MAX_COLOR_TARGETS,
+    decode_rec_handle, iter_ubo_updates, make_rec_handle, map_nvn_stage_slot, OvkCmd, OVK_MAX_COLOR_TARGETS,
     OVK_MAX_IMG_BINDS, OVK_MAX_SEP_SAMP, OVK_MAX_SEP_TEX, OVK_MAX_SSBOS, OVK_MAX_TEX_BINDS, OVK_MAX_UBOS,
     OVK_MAX_VTX_ATTRIBS, OVK_MAX_VTX_STREAMS,
 };
@@ -80,19 +80,15 @@ unsafe fn cb_adjust_tex_handle(c: *const OunceCmdBuf, h: u64) -> u64 {
     (tid as u64) | ((sid as u64) << 32)
 }
 
-pub(crate) fn resolve_recorded_cmds(handle: u64) -> Option<Vec<OvkCmd>> {
-    let guard = unsafe { crate::shims::core::kanso_shims_tls_enter() };
-    let res = if let Some(slot) = decode_rec_handle(handle) {
+pub(crate) fn resolve_recorded_cmds(handle: u64) -> Option<Arc<[OvkCmd]>> {
+    if let Some(slot) = decode_rec_handle(handle) {
         let tbl = NVN_TABLES.lock();
-        tbl.recorded_batches.get(&slot).map(|b| b.cmds.clone())
-    } else {
-        let cb = unsafe { ovk_find_cb(handle as usize as *const c_void) };
-        if cb.is_null() {
-            None
-        } else {
-            Some(unsafe { (*cb).cmds.clone() })
-        }
-    };
+        return tbl.recorded_batches.get(&slot).map(|b| Arc::clone(&b.cmds));
+    }
+    // A live command buffer can still be changed, so this compatibility path needs a snapshot.
+    let guard = unsafe { crate::shims::core::kanso_shims_tls_enter() };
+    let cb = unsafe { ovk_find_cb(handle as usize as *const c_void) };
+    let res = if cb.is_null() { None } else { Some(unsafe { Arc::from((*cb).cmds.as_slice()) }) };
     unsafe { crate::shims::core::kanso_shims_tls_exit(guard) };
     res
 }
@@ -148,7 +144,7 @@ unsafe extern "C" fn ovk_nvnCbEnd(cb: *mut c_void) -> u64 {
     (*c).recording = false;
     let guard = crate::shims::core::kanso_shims_tls_enter();
     let id = {
-        let cmds = (*c).cmds.clone();
+        let cmds = Arc::from((*c).cmds.as_slice());
         let chunks = core::mem::take(&mut (*c).rec_chunks);
         let owner_cb = (*c).key_obj;
         let mut tbl = NVN_TABLES.lock();
@@ -177,8 +173,9 @@ unsafe extern "C" fn ovk_nvnCbCallCommands(cb: *mut c_void, n_handles: i32, hand
     }
     for i in 0..(n_handles as usize) {
         if let Some(src) = resolve_recorded_cmds(*handles.add(i)) {
-            for cmd in src {
-                cb_push_cmd(cb, cmd);
+            let c = find_or_alloc_cb(cb);
+            if !c.is_null() {
+                (*c).cmds.extend_from_slice(&src);
             }
         }
     }
@@ -785,9 +782,10 @@ unsafe extern "C" fn ovk_nvnCbUpdateUbo(
     if data.is_null() || sz == 0 || off < 0 {
         return;
     }
-    let slice = core::slice::from_raw_parts(data as *const u8, sz);
-    for cmd in chunk_ubo_updates(buf, off, slice) {
-        cb_push_cmd(cb, cmd);
+    let c = find_or_alloc_cb(cb);
+    if !c.is_null() {
+        let slice = core::slice::from_raw_parts(data as *const u8, sz);
+        (*c).cmds.extend(iter_ubo_updates(buf, off, slice));
     }
 }
 
@@ -1238,6 +1236,7 @@ mod tests {
             assert_eq!(ovk_nvnCbIsRecording(cb), 0);
 
             let cmds = resolve_recorded_cmds(rec_h).expect("recorded batch present");
+            assert!(Arc::ptr_eq(&cmds, &resolve_recorded_cmds(rec_h).unwrap()));
             assert_eq!(cmds.len(), 4);
             assert!(matches!(cmds[0], OvkCmd::SetViewportSwizzles { first: 0, swizzle } if swizzle == swz));
             assert!(matches!(cmds[1], OvkCmd::ClearDepth { depth_mask: true, stencil_mask: 0xFF, .. }));
@@ -1246,6 +1245,7 @@ mod tests {
 
             ovk_nvnCbFinalize(cb);
             assert!(resolve_recorded_cmds(rec_h).is_none());
+            assert!(matches!(cmds[3], OvkCmd::ReportCounter { kind: 1, addr: 0x8000_0010 }));
         }
     }
 

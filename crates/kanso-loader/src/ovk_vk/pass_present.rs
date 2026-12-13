@@ -86,6 +86,7 @@ struct PassPresState {
     hud_h0: u64,
     last_tick: u64,
     max_dt: u64,
+    present_ticks: u64,
     wf: u32,
     hf: u32,
 }
@@ -121,9 +122,50 @@ impl PassPresState {
             hud_h0: 0,
             last_tick: 0,
             max_dt: 0,
+            present_ticks: 0,
             wf: 0,
             hf: 0,
         }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct PassPerf {
+    frames: u32,
+    fps: f64,
+    max_ms: f64,
+    present_ms: f64,
+}
+
+impl PassPresState {
+    /// Count intervals, not the first frame. A long stall belongs to the window
+    /// that ends with the first frame after the stall, just as in the NVN path.
+    fn record_present(&mut self, now: u64, freq: u64, present_ticks: u64) -> Option<PassPerf> {
+        if self.fps_w0 == 0 {
+            self.fps_w0 = now;
+            self.last_tick = now;
+            return None;
+        }
+        self.max_dt = self.max_dt.max(now.saturating_sub(self.last_tick));
+        self.last_tick = now;
+        self.present_ticks = self.present_ticks.saturating_add(present_ticks);
+        self.wf += 1;
+        let elapsed = now.saturating_sub(self.fps_w0);
+        if elapsed < freq.saturating_mul(5) {
+            return None;
+        }
+        let ms_per_tick = 1000.0 / freq as f64;
+        let sample = PassPerf {
+            frames: self.wf,
+            fps: self.wf as f64 * freq as f64 / elapsed as f64,
+            max_ms: self.max_dt as f64 * ms_per_tick,
+            present_ms: self.present_ticks as f64 * ms_per_tick / self.wf as f64,
+        };
+        self.fps_w0 = now;
+        self.wf = 0;
+        self.max_dt = 0;
+        self.present_ticks = 0;
+        Some(sample)
     }
 }
 
@@ -1082,22 +1124,19 @@ pub(crate) unsafe extern "C" fn pass_queue_present(q: VkQueue, pi: *const VkPres
     }
 
     PROF_IN_VK.store(0, Ordering::Relaxed);
-    PROF_VK_PRES_TICKS.fetch_add(arm_get_system_tick().saturating_sub(pt0), Ordering::Relaxed);
-
     let now = arm_get_system_tick();
+    let present_ticks = now.saturating_sub(pt0);
+    PROF_VK_PRES_TICKS.fetch_add(present_ticks, Ordering::Relaxed);
     let freq = arm_get_system_tick_freq();
     if freq > 0 {
         let mut hud_vals = None;
-        {
+        let perf = {
             let mut pp = PP.lock();
-            if pp.fps_w0 == 0 {
+            if !show_perf || pp.hud_h0 == 0 {
                 pp.hud_h0 = now;
-                pp.fps_w0 = now;
-                pp.last_tick = now;
+                pp.hf = 0;
             } else {
-                pp.last_tick = now;
                 pp.hf += 1;
-                pp.wf += 1;
                 if now.saturating_sub(pp.hud_h0) >= freq / 2 {
                     let hsec = (now - pp.hud_h0) as f64 / (freq as f64);
                     let hfps = if hsec > 0.0 { (pp.hf as f64) / hsec } else { 0.0 };
@@ -1107,9 +1146,16 @@ pub(crate) unsafe extern "C" fn pass_queue_present(q: VkQueue, pi: *const VkPres
                     pp.hf = 0;
                 }
             }
-        }
+            pp.record_present(now, freq, present_ticks)
+        };
         if let Some((hfps, dt)) = hud_vals {
             hud_update(hfps, dt, gw as i32, gh as i32, sw_w, sw_h);
+        }
+        if let Some(p) = perf {
+            log_rust(format_args!(
+                "[vk-pass] perf: fps={:.1} frames={} dt_max={:.1}ms pres={:.2}ms total={}",
+                p.fps, p.frames, p.max_ms, p.present_ms, cnt
+            ));
         }
     }
 
@@ -1160,6 +1206,24 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_timing_keeps_stalls_in_one_window_and_excludes_initialization() {
+        let mut pp = PassPresState::new();
+        assert_eq!(pp.record_present(1000, 1000, 900), None);
+        assert_eq!(pp.record_present(1020, 1000, 2), None);
+        assert_eq!(
+            pp.record_present(6000, 1000, 4),
+            Some(PassPerf { frames: 2, fps: 0.4, max_ms: 4980.0, present_ms: 3.0 })
+        );
+        for i in 1..250 {
+            assert_eq!(pp.record_present(6000 + i * 20, 1000, 1), None);
+        }
+        assert_eq!(
+            pp.record_present(11000, 1000, 1),
+            Some(PassPerf { frames: 250, fps: 50.0, max_ms: 20.0, present_ms: 1.0 })
+        );
+    }
+
+    #[test]
     fn pass_queue_present_frame1_and_first_acquire_obey_lock_rank() {
         let _vk_guard = crate::ovk_nvn::TEST_OVK_VK_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -1190,8 +1254,10 @@ mod tests {
             assert_eq!(acq_idx, 0);
 
             PASS_PRES_COUNT.store(0, Ordering::Relaxed);
+            let before = crate::ovk_vk::total_presents();
             let rc_pres = pass_queue_present(null_mut(), null());
             assert_eq!(rc_pres, VK_SUCCESS);
+            assert_eq!(crate::ovk_vk::total_presents(), before + 1);
         }
     }
 

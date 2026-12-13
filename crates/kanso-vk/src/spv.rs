@@ -126,6 +126,64 @@ impl ShaderBindingRecord {
     }
 }
 
+/// Older nxkit packs used first-use order instead of the driver's storage-buffer slots.
+/// These Smash vertex variants reconstruct normals: binding 4 reads nine index pairs
+/// per vertex (slot 1), then binding 5 reads positions at a 28-byte stride (slot 0).
+/// The original driver offsets are absent from the old reflection, so only repair
+/// known keys with the exact old pair. Newer packs already have the right slots.
+pub fn fix_legacy_adjacency_slots(key: [u8; 8], bindings: &mut [ShaderBindingRecord]) {
+    if !matches!(
+        u64::from_be_bytes(key),
+        0x2be4_5b98_3c84_e801
+            | 0x4d52_10a2_0b21_2226
+            | 0x32b6_4f7c_f42e_46c9
+            | 0x38f5_7392_f72e_39ea
+            | 0x7a70_5d95_b7b2_63b0
+            | 0xaad8_a28f_3c46_0601
+            | 0x8e31_5e43_38e3_ebcf
+            | 0x90e4_3622_3deb_318d
+    ) {
+        return;
+    }
+    let mut buffers = bindings.iter_mut().filter(|b| b.kind == 1);
+    let (Some(pairs), Some(positions), None) = (buffers.next(), buffers.next(), buffers.next()) else { return };
+    let signature = |b: &ShaderBindingRecord| (b.set, b.binding, b.writable, b.nvn_slot, b.size_bytes);
+    if signature(pairs) == (0, 4, 0, 0, 0) && signature(positions) == (0, 5, 0, 1, 0) {
+        core::mem::swap(&mut pairs.nvn_slot, &mut positions.nvn_slot);
+    }
+}
+
+/// Legacy nxkit packs have no sampler field, but their OpName still encodes the two
+/// C2 word offsets. Both offsets must point at 8-byte entries in the respective tables.
+fn legacy_texture_name(words: &[u32]) -> Option<(usize, usize)> {
+    let mut bytes = [0u8; 24];
+    if words.len() > bytes.len() / 4 {
+        return None;
+    }
+    for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = word.to_le_bytes();
+    }
+    let end = bytes[..words.len() * 4].iter().position(|&b| b == 0)?;
+    let name = core::str::from_utf8(&bytes[..end]).ok()?;
+    let (stage, rest) = name.split_once("_t_cb")?;
+    let (buffers, hex) = rest.split_once('_')?;
+    // 196610 = 2 | ((2 + 1) << 16): both words come from constant buffer 2.
+    if !matches!(stage, "vp" | "fp" | "gp" | "cp") || !matches!(buffers, "196610" | "2") || hex.len() != 8 {
+        return None;
+    }
+    let handle = u32::from_str_radix(hex, 16).ok()?;
+    if handle >> 28 != 1 {
+        return None;
+    }
+    let texture = ((handle & 0x3fff) * 4).checked_sub(0x168)?;
+    let sampler = (((handle >> 14) & 0x3fff) * 4).checked_sub(0x568)?;
+    if (texture | sampler) & 7 != 0 {
+        return None;
+    }
+    let slots = ((texture / 8) as usize, (sampler / 8) as usize);
+    (slots.0 < OVK_MAX_SEP_TEX && slots.1 < OVK_MAX_SEP_SAMP).then_some(slots)
+}
+
 /// Maps an OVK `spvpack` binding kind into a `VkDescriptorType` value (`ovk_vk_shader.c`).
 pub const fn desc_type_for_kind(kind: u8) -> u32 {
     match kind {
@@ -173,6 +231,13 @@ pub fn patch_fragment_spv_descriptor_set(words: &mut [u32]) -> usize {
 /// itself (`textureBuffer`, `imageBuffer`), an `OpTypeSampledImage` of it (`samplerBuffer`), or an array of
 /// either. Returns `(descriptor_set, binding, is_storage)` tuples (`Sampled == 2` -> storage texel buffer).
 pub fn find_texel_buffer_bindings(words: &[u32]) -> Vec<(u32, u32, bool)> {
+    resolve_texture_bindings(words, &mut [])
+}
+
+/// Find texel buffers and recover missing separate sampler slots in the same pass.
+/// The pack's explicit sampler always wins. Match by variable, set, binding and texture
+/// slot, since OpName and the reflection table can be in different orders.
+pub fn resolve_texture_bindings(words: &[u32], bindings: &mut [ShaderBindingRecord]) -> Vec<(u32, u32, bool)> {
     let mut out = Vec::new();
     if words.len() < 5 || words[0] != SPV_MAGIC {
         return out;
@@ -184,6 +249,9 @@ pub fn find_texel_buffer_bindings(words: &[u32]) -> Vec<(u32, u32, bool)> {
     let mut arrays: Vec<(u32, u32)> = Vec::new();
     let mut ptrs: Vec<(u32, u32)> = Vec::new();
     let mut vars: Vec<(u32, u32)> = Vec::new();
+    let legacy =
+        bindings.iter().any(|b| b.kind == 4 && b.sampler_slot == -1 && matches!(b.tex_slot(), TexSlot::Separate(_)));
+    let mut names = Vec::new();
 
     let mut i = 5usize;
     while i < words.len() {
@@ -194,6 +262,13 @@ pub fn find_texel_buffer_bindings(words: &[u32]) -> Vec<(u32, u32, bool)> {
             break;
         }
         match op {
+            5 if legacy && wc >= 3 => {
+                // OpName
+                if let Some((texture, sampler)) = legacy_texture_name(&words[i + 2..i + wc]) {
+                    names.push((words[i + 1], texture, sampler));
+                }
+            }
+            54 => break, // OpFunction: global variables and annotations are complete.
             SPV_OP_DECORATE if wc == 4 => {
                 let id = words[i + 1];
                 let dec = words[i + 2];
@@ -239,6 +314,22 @@ pub fn find_texel_buffer_bindings(words: &[u32]) -> Vec<(u32, u32, bool)> {
         i += wc;
     }
 
+    for (id, texture, sampler) in names {
+        if !vars.iter().any(|&(var, _)| var == id) {
+            continue;
+        }
+        let Some(&(_, set)) = dec_sets.iter().find(|&&(var, _)| var == id) else { continue };
+        let Some(&(_, binding)) = dec_bindings.iter().find(|&&(var, _)| var == id) else { continue };
+        if let Some(rec) = bindings.iter_mut().find(|b| {
+            b.kind == 4
+                && b.sampler_slot == -1
+                && b.set == set
+                && b.binding == binding
+                && b.tex_slot() == TexSlot::Separate(texture)
+        }) {
+            rec.sampler_slot = sampler as i32;
+        }
+    }
     if buf_images.is_empty() {
         return out;
     }
